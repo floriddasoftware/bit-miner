@@ -1,14 +1,15 @@
+
 use qp_hd::{
-    commands::qtm_open_manifold_until,
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
     qp44::QP44Event,
+    PersistedEvent,
 };
 use qtm_graph::graph::{
     frame::Depth,
     scale::Scale,
 };
-use quantom_value::QuantPerm;
+use quantom_value::{Heritage, QuantPerm};
 
 use crate::broadcast::ElectrumBroadcastService;
 
@@ -116,33 +117,33 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        let pre_settlement =
-            qtm_open_manifold_until(substrate, self.activation);
-
-        let (bitcoin_inputs, retained_mass, depth) =
-            self.bitcoin_inputs(
-                &observed,
-                &pre_settlement.state,
-            )?;
-
-        let (heritage, submission_ordinal) = self
+        // Resolve the persisted submission constant before collecting inputs.
+        let constant = self
             .miner
-            .submit(
-                substrate,
-                self.activation,
-                pre_settlement.state,
-                &depth,
-                None,
-            )
+            .submit(substrate, self.activation)
             .map_err(|error| {
                 SettlementError::Backend(format!(
-                    "miner transit failed: substrate={} activation={} network={}: {}",
+                    "miner submission failed: substrate={} activation={} network={}: {}",
                     substrate,
                     self.activation,
                     self.network,
                     error,
                 ))
             })?;
+
+        // The exile event is the authoritative source for this settlement.
+        let (pre_settlement, heritage, submission_ordinal) = match constant {
+            PersistedEvent::Exile(event) => (
+                &event.heritage.state,
+                event.heritage,
+                event.heritage.state.activations(),
+            ),
+            PersistedEvent::Transit(_) => {
+                return Err(SettlementError::Backend(
+                    "submission root must resolve to an exile constant".into(),
+                ));
+            }
+        };
 
         let submission_index =
             usize::try_from(submission_ordinal).map_err(|error| {
@@ -154,6 +155,9 @@ impl BitcoinObservationPipeline {
                     error,
                 ))
             })?;
+
+        let (bitcoin_inputs, retained_mass, depth) =
+            self.bitcoin_inputs(&observed, pre_settlement)?;
 
         let direction = Miner::direction(
             heritage,
