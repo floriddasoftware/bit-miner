@@ -12,8 +12,10 @@ use bitcoin::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use qp_hd::commands::{load_budget, load_wirepackets, persist_wirepackets};
-use qp_hd::pathsregistry::CoinType;
+use qp_hd::{
+    commands::{load_budget, load_wirepackets, persist_wirepackets},
+    pathsregistry::CoinType,
+};
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -297,11 +299,10 @@ fn packet_outpoint(packet: &WirePacket) -> OutPoint {
     OutPoint::new(packet.txid(), packet.vout())
 }
 
-
-/// Validates the clip and budget, processes the observation, resolves
-/// miner-generated and external Bitcoin prevouts, persists and verifies
-/// wire packets, signs the PSBT, and broadcasts the signed Bitcoin
-/// transaction and QTM packets.
+/// Validates the clip and budget, processes the observation via `pipeline.process()`,
+/// persists and reloads wire packets at `submission`, builds `ParentIndex`, resolves
+/// prevouts, verifies the settlement receipt's signing coordinate against its script,
+/// prepares and signs the PSBT, and broadcasts the Bitcoin transaction and QTM wire packets.
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
@@ -335,8 +336,7 @@ pub async fn refresh(
             ))
         })?;
 
-    // Process settlement first. The ordinal is returned by the same
-    // Miner::submit() call that creates the event heritage.
+    // 1. Resolve submission from pipeline.process() (Miner is sole ordinal authority).
     let Some((
         finalized,
         mut payload,
@@ -348,6 +348,7 @@ pub async fn refresh(
         return Ok(None);
     };
 
+    // 2. Validate submission against the budget bound.
     if submission == 0 {
         return Err(fail(format!(
             "invalid root-resolved submission ordinal: substrate={substrate} activation={activation} network={network} submission={submission}"
@@ -359,57 +360,6 @@ pub async fn refresh(
             "submission exceeds budget: substrate={substrate} activation={activation} network={network} submission={submission} max={}",
             budget.max_events,
         )));
-    }
-
-    // Derive the previous persisted range from the authoritative ordinal.
-    let persisted = submission.checked_sub(1).ok_or_else(|| {
-        fail(format!(
-            "invalid previous submission boundary: substrate={substrate} activation={activation} network={network} submission={submission}"
-        ))
-    })?;
-
-    // Index packets from every previous submission.
-    let mut parents = ParentIndex::new();
-
-    for parent_submission in 1..=persisted {
-        let bytes = load_wirepackets(
-            substrate,
-            activation,
-            &network,
-            parent_submission,
-        )
-        .map_err(|e| {
-            fail(format!(
-                "wirepacket load failed: substrate={substrate} activation={activation} network={network} submission={parent_submission}: {e}"
-            ))
-        })?;
-
-        let packets = decode_wirepackets(&bytes)?;
-
-        let parent_commitment = packets
-            .first()
-            .ok_or_else(|| {
-                fail(format!(
-                    "persisted wire packets are empty: substrate={substrate} activation={activation} network={network} submission={parent_submission}"
-                ))
-            })?
-            .commitment;
-
-        if packets
-            .iter()
-            .any(|packet| packet.commitment != parent_commitment)
-        {
-            return Err(fail(format!(
-                "mixed commitments in persisted wire packets: substrate={substrate} activation={activation} network={network} submission={parent_submission}"
-            )));
-        }
-
-        for packet in packets {
-            parents
-                .entry(packet_outpoint(&packet))
-                .or_default()
-                .push((parent_submission, packet));
-        }
     }
 
     let tx = &finalized.transaction;
@@ -447,7 +397,7 @@ pub async fn refresh(
         ));
     }
 
-    // Serve the new outputs only after settlement and materialization.
+    // 3. Generate packet_bytes for the single submission.
     let generated = finalized.wire_packets(commitment);
 
     if generated.is_empty() {
@@ -468,8 +418,98 @@ pub async fn refresh(
         ));
     }
 
-    // Resolve every input against previous QTM packets first.
-    // Fall back to Bitcoin only when no QTM parent exists.
+    let mut packet_bytes = Vec::new();
+
+    for packet in &generated {
+        let body = packet.serialize();
+
+        if body.is_empty() {
+            return Err(fail(
+                "wire-packet serialization failed",
+            ));
+        }
+
+        let len = u32::try_from(body.len())
+            .map_err(|e| fail(e.to_string()))?;
+
+        packet_bytes.extend_from_slice(&len.to_be_bytes());
+        packet_bytes.extend_from_slice(&body);
+    }
+
+    // 4. Persist one packet object at the submission ordinal.
+    persist_wirepackets(
+        substrate,
+        activation,
+        &network,
+        submission,
+        &packet_bytes,
+    )
+    .map_err(|e| {
+        fail(format!(
+            "wire-packet persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+        ))
+    })?;
+
+    // 5. Load persisted packets downstream (only after persistence).
+    let persisted_bytes = load_wirepackets(
+        substrate,
+        activation,
+        &network,
+        submission,
+    )
+    .map_err(|e| {
+        fail(format!(
+            "wire-packet reload failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+        ))
+    })?;
+
+    // 6. Decode and validate persisted packets.
+    let wire_packets = decode_wirepackets(&persisted_bytes)?;
+
+    let first_commitment = wire_packets
+        .first()
+        .ok_or_else(|| {
+            fail(format!(
+                "persisted wire packets are empty: substrate={substrate} activation={activation} network={network} submission={submission}"
+            ))
+        })?
+        .commitment;
+
+    if wire_packets
+        .iter()
+        .any(|packet| packet.commitment != first_commitment)
+    {
+        return Err(fail(format!(
+            "mixed commitments in persisted wire packets: substrate={substrate} activation={activation} network={network} submission={submission}"
+        )));
+    }
+
+    if wire_packets.len() != generated.len()
+        || !wire_packets.iter().all(matches)
+    {
+        return Err(fail(
+            "persisted packets differ from finalized submission",
+        ));
+    }
+
+    // 7. Build ParentIndex from the persisted packets without replicated copies.
+    let mut parents = ParentIndex::new();
+
+    for packet in &wire_packets {
+        parents
+            .entry(packet_outpoint(packet))
+            .or_default()
+            .push((submission, packet.clone()));
+    }
+
+    println!(
+        "qtm_wirepackets=persisted substrate={substrate} activation={activation} network={network} submission={submission} commitment={} packets={} bytes={}",
+        hex::encode(commitment),
+        wire_packets.len(),
+        persisted_bytes.len(),
+    );
+
+    // 8. Resolve prevouts against QTM ParentIndex first, then Bitcoin fallback.
     let client = reqwest::Client::new();
     let mut prevouts = Vec::with_capacity(tx.input.len());
 
@@ -568,7 +608,7 @@ pub async fn refresh(
         prevouts.push(resolved);
     }
 
-    // Build the PSBT after resolving all previous outputs.
+    // 9. Prepare PSBT using the finalized settlement and resolved prevouts.
     let mut psbt = BitcoinPsbt::from_settlement(&finalized, prevouts)
         .map_err(|e| {
             fail(format!(
@@ -576,75 +616,12 @@ pub async fn refresh(
             ))
         })?;
 
-    // Serialize the current submission's generated QTM packets.
-    let mut packet_bytes = Vec::new();
-
-    for packet in &generated {
-        let body = packet.serialize();
-
-        if body.is_empty() {
-            return Err(fail(
-                "wire-packet serialization failed",
-            ));
-        }
-
-        let len = u32::try_from(body.len())
-            .map_err(|e| fail(e.to_string()))?;
-
-        packet_bytes.extend_from_slice(&len.to_be_bytes());
-        packet_bytes.extend_from_slice(&body);
-    }
-
-    // Persist under the exact ordinal returned by Miner::submit().
-    persist_wirepackets(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &packet_bytes,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "wire-packet persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    // Reload and verify the exact persisted submission.
-    let persisted_bytes = load_wirepackets(
-        substrate,
-        activation,
-        &network,
-        submission,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "wire-packet reload failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    let wire_packets = decode_wirepackets(&persisted_bytes)?;
-
-    if wire_packets.len() != generated.len()
-        || !wire_packets.iter().all(matches)
-    {
-        return Err(fail(
-            "persisted packets differ from finalized submission",
-        ));
-    }
-
-    println!(
-        "qtm_wirepackets=persisted substrate={substrate} activation={activation} network={network} submission={submission} commitment={} packets={} bytes={}",
-        hex::encode(commitment),
-        wire_packets.len(),
-        persisted_bytes.len(),
-    );
-
     println!(
         "bitcoin_psbt=prepared submission={submission} unsigned_txid={}",
         psbt.unsigned_txid(),
     );
 
-    // Sign using the finalized settlement receipt.
+    // Sign using the finalized settlement receipt's heritage state and QTM coordinate.
     let settlementreceipt = finalized
         .receipt
         .as_ref()
@@ -652,8 +629,23 @@ pub async fn refresh(
             fail("finalized settlement has no receipt")
         })?;
 
-    let coordinate = settlementreceipt.event.qtm.coordinate;
     let manifold = &settlementreceipt.event.heritage.state;
+    let signing_coordinate = settlementreceipt.event.qtm.coordinate;
+
+    let expected_script = crate::bit_block::derive_script_pubkey(
+        signing_coordinate,
+    )
+    .map_err(|e| {
+        fail(format!(
+            "settlement signing script derivation failed: {e}"
+        ))
+    })?;
+
+    if settlementreceipt.script_pubkey != expected_script {
+        return Err(fail(
+            "settlement receipt script does not match its QTM signing coordinate",
+        ));
+    }
 
     let unsigned_transaction = &psbt.psbt.unsigned_tx;
     let mut signed_transaction = unsigned_transaction.clone();
@@ -709,7 +701,7 @@ pub async fn refresh(
         payload_input
             .sign(
                 manifold,
-                coordinate,
+                signing_coordinate,
                 unsigned_transaction,
                 index,
                 value,
