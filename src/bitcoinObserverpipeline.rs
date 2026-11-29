@@ -1,3 +1,4 @@
+
 use qp_hd::{
     commands::qtm_open_manifold_until,
     protocol_id::LockedStructure,
@@ -5,7 +6,7 @@ use qp_hd::{
     qp44::QP44Event,
 };
 use qtm_graph::graph::{
-    frame::{Depth, Direction},
+    frame::Depth,
     scale::Scale,
 };
 use quantom_value::QuantPerm;
@@ -101,7 +102,7 @@ impl BitcoinObservationPipeline {
         substrate: &str,
         observed: ObservedBitcoinTransaction,
     ) -> Result<
-        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
+        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32], u64)>,
         SettlementError,
     > {
         if !self.chain.active {
@@ -125,7 +126,7 @@ impl BitcoinObservationPipeline {
                 &pre_settlement.state,
             )?;
 
-        let (heritage, submission) = self
+        let (heritage, submission_ordinal) = self
             .miner
             .submit(
                 substrate,
@@ -144,15 +145,16 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        let submission = usize::try_from(submission).map_err(|error| {
-            SettlementError::Backend(format!(
-                "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
-                substrate,
-                self.activation,
-                self.network,
-                error,
-            ))
-        })?;
+        let submission_index =
+            usize::try_from(submission_ordinal).map_err(|error| {
+                SettlementError::Backend(format!(
+                    "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
+                    substrate,
+                    self.activation,
+                    self.network,
+                    error,
+                ))
+            })?;
 
         let direction = Miner::direction(
             heritage,
@@ -193,7 +195,7 @@ impl BitcoinObservationPipeline {
                 retained_mass,
                 event_receipt,
                 observed,
-                submission,
+                submission_index,
             )?
         else {
             return Ok(None);
@@ -204,6 +206,7 @@ impl BitcoinObservationPipeline {
             payload,
             retained_mass,
             commitment,
+            submission_ordinal,
         )))
     }
 
