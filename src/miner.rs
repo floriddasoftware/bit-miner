@@ -18,6 +18,7 @@ pub struct ActiveClip {
 pub struct Miner {
     pub clips: Vec<ActiveClip>,
     pub broadcaster: Broadcaster,
+    pub transaction: Option<QuantumTransaction>,
 }
 
 fn not_found(message: String) -> io::Error {
@@ -35,6 +36,7 @@ impl Miner {
         Self {
             clips: vec![clip],
             broadcaster: Broadcaster::init(),
+            transaction: None,
         }
     }
 
@@ -86,34 +88,50 @@ impl Miner {
         Direction::new(heritage, scale)
     }
 
+    #[inline(always)]
+    pub fn transaction(&self) -> Option<&QuantumTransaction> {
+        self.transaction.as_ref()
+    }
+
+    #[inline(always)]
+    pub fn constant(&self) -> Option<&PersistedEvent> {
+        self.transaction
+            .as_ref()
+            .map(|transaction| &transaction.constant)
+    }
+
     pub fn submit(
-        &self,
+        &mut self,
         substrate: &str,
         activation: u64,
         manifold: QuantPerm,
         depth: &Depth,
         provided_seed: Option<&[u8]>,
-    ) -> Result<(Heritage, u64), io::Error> {
+    ) -> Result<(Heritage, &PersistedEvent), io::Error> {
         self.clip(substrate).ok_or_else(|| {
-            not_found(format!("active clip not found: {substrate}"))
+            not_found(format!("active clip not found: {substrate"))
         })?;
 
-        let transaction = QuantumTransaction::send(
-            substrate,
-            activation,
+        // Miner owns the QuantumTransaction and its resolved constant.
+        self.transaction = Some(
+            QuantumTransaction::send(
+                substrate,
+                activation,
+            ),
         );
 
-        let submission = match transaction.constant {
-            PersistedEvent::Exile(event) => {
-                event.heritage.state.activations()
-            }
-            PersistedEvent::Transit(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "submission root must resolve to an exile constant",
-                ));
-            }
-        };
+        let constant = &self
+            .transaction
+            .as_ref()
+            .expect("transaction initialized")
+            .constant;
+
+        if !matches!(constant, PersistedEvent::Exile(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "submission root must resolve to an exile constant",
+            ));
+        }
 
         let heritage = Self::transit(
             manifold,
@@ -121,6 +139,6 @@ impl Miner {
             provided_seed,
         );
 
-        Ok((heritage, submission))
+        Ok((heritage, constant))
     }
 }
