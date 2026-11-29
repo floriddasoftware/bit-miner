@@ -1,10 +1,11 @@
+
 use std::io;
 
 use qtm_graph::graph::{
-    frame::{Depth, Direction},
+    frame::Direction,
     scale::Scale,
 };
-use quantom_value::{Heritage, QuantPerm, Retain};
+use quantom_value::{Heritage, QuantPerm};
 
 use qp_hd::{PersistedEvent, QuantumTransaction};
 
@@ -51,31 +52,6 @@ impl Miner {
     }
 
     #[inline(always)]
-    pub fn realize_depth(
-        manifold: &QuantPerm,
-        depth: &Depth,
-    ) -> Retain {
-        Direction::realize_depth(manifold, depth)
-    }
-
-    #[inline(always)]
-    pub fn deep(
-        manifold: &QuantPerm,
-        depth: &Depth,
-    ) -> Retain {
-        Self::realize_depth(manifold, depth)
-    }
-
-    #[inline(always)]
-    pub fn transit(
-        manifold: QuantPerm,
-        depth: &Depth,
-        provided_seed: Option<&[u8]>,
-    ) -> Heritage {
-        Direction::transit(manifold, depth, provided_seed)
-    }
-
-    #[inline(always)]
     pub fn exile(manifold: QuantPerm) -> Heritage {
         Direction::exile(manifold)
     }
@@ -104,15 +80,13 @@ impl Miner {
         &mut self,
         substrate: &str,
         activation: u64,
-        manifold: QuantPerm,
-        depth: &Depth,
-        provided_seed: Option<&[u8]>,
-    ) -> Result<(Heritage, &PersistedEvent), io::Error> {
+    ) -> Result<&PersistedEvent, io::Error> {
         self.clip(substrate).ok_or_else(|| {
-            not_found(format!("active clip not found: {substrate"))
+            not_found(format!(
+                "active clip not found: {substrate}",
+            ))
         })?;
 
-        // Miner owns the QuantumTransaction and its resolved constant.
         self.transaction = Some(
             QuantumTransaction::send(
                 substrate,
@@ -133,12 +107,6 @@ impl Miner {
             ));
         }
 
-        let heritage = Self::transit(
-            manifold,
-            depth,
-            provided_seed,
-        );
-
-        Ok((heritage, constant))
+        Ok(constant)
     }
 }
