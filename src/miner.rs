@@ -1,10 +1,11 @@
+
 use std::io;
 
 use qtm_graph::graph::{
-    frame::Direction,
+    frame::{Depth, Direction},
     scale::Scale,
 };
-use quantom_value::{Heritage, QuantPerm};
+use quantom_value::{Heritage, QuantPerm, Retain};
 
 use qp_hd::{PersistedEvent, QuantumTransaction};
 
@@ -61,6 +62,19 @@ impl Miner {
         scale: Scale,
     ) -> Direction {
         Direction::new(heritage, scale)
+    }
+
+    /// Delegate depth realization to the canonical graph frame.
+    ///
+    /// Depth owns the retained object occurrences. Direction realizes
+    /// those occurrences against the manifold and returns the resulting
+    /// Retain value.
+    #[inline(always)]
+    pub fn deep(
+        manifold: &QuantPerm,
+        depth: &Depth,
+    ) -> Retain {
+        Direction::realize_depth(manifold, depth)
     }
 
     #[inline(always)]
