@@ -36,7 +36,7 @@ pub type ObservationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 type ParentIndex = HashMap<OutPoint, Vec<(u64, WirePacket)>>;
 
 pub type PipelineOutcome = Result<
-    Option<(FinalizedSettlement, BitcoinPsbt, u128, [u8; 32])>,
+    Option<(FinalizedSettlement, BitcoinPsbt, u128, [u8; 32], u64)>,
     SettlementError,
 >;
 
@@ -307,17 +307,19 @@ pub async fn refresh(
     substrate: &str,
     observed: ObservedBitcoinTransaction,
 ) -> PipelineOutcome {
-    let activation = pipeline
+    // The pipeline owns the activation selector.
+    let activation = pipeline.activation();
+    let network = pipeline.network().to_owned();
+
+    // Validate clip existence without using its activation as authority.
+    pipeline
         .miner
         .clip(substrate)
-        .map(|clip| clip.activation)
         .ok_or_else(|| {
             fail(format!(
                 "no active miner clip: substrate={substrate}"
             ))
         })?;
-
-    let network = pipeline.network().to_owned();
 
     if observed.source.activation != activation {
         return Err(fail(format!(
@@ -326,37 +328,47 @@ pub async fn refresh(
         )));
     }
 
-    let budget = load_budget(substrate, activation, &network).map_err(|e| {
-        fail(format!(
-            "budget load failed: substrate={substrate} activation={activation} network={network}: {e}"
-        ))
-    })?;
+    let budget = load_budget(substrate, activation, &network)
+        .map_err(|e| {
+            fail(format!(
+                "budget load failed: substrate={substrate} activation={activation} network={network}: {e}"
+            ))
+        })?;
 
-    let persisted = pipeline
-        .miner
-        .submissions
-        .get(substrate)
-        .copied()
-        .unwrap_or(0);
+    // Process settlement first. The ordinal is returned by the same
+    // Miner::submit() call that creates the event heritage.
+    let Some((
+        finalized,
+        mut payload,
+        retained_mass,
+        commitment,
+        submission,
+    )) = pipeline.process(substrate, observed)?
+    else {
+        return Ok(None);
+    };
 
-    if persisted > budget.max_events {
+    if submission == 0 {
         return Err(fail(format!(
-            "submission count exceeds budget: substrate={substrate} activation={activation} network={network} persisted={persisted} max={}",
+            "invalid root-resolved submission ordinal: substrate={substrate} activation={activation} network={network} submission={submission}"
+        )));
+    }
+
+    if submission > budget.max_events {
+        return Err(fail(format!(
+            "submission exceeds budget: substrate={substrate} activation={activation} network={network} submission={submission} max={}",
             budget.max_events,
         )));
     }
 
-    let submission = persisted
-        .checked_add(1)
-        .filter(|next| *next <= budget.max_events)
-        .ok_or_else(|| {
-            fail(format!(
-                "submission budget exhausted: substrate={substrate} activation={activation} network={network} max={}",
-                budget.max_events,
-            ))
-        })?;
+    // Derive the previous persisted range from the authoritative ordinal.
+    let persisted = submission.checked_sub(1).ok_or_else(|| {
+        fail(format!(
+            "invalid previous submission boundary: substrate={substrate} activation={activation} network={network} submission={submission}"
+        ))
+    })?;
 
-    // Index persisted packets from every previous submission.
+    // Index packets from every previous submission.
     let mut parents = ParentIndex::new();
 
     for parent_submission in 1..=persisted {
@@ -374,7 +386,7 @@ pub async fn refresh(
 
         let packets = decode_wirepackets(&bytes)?;
 
-        let commitment = packets
+        let parent_commitment = packets
             .first()
             .ok_or_else(|| {
                 fail(format!(
@@ -385,7 +397,7 @@ pub async fn refresh(
 
         if packets
             .iter()
-            .any(|packet| packet.commitment != commitment)
+            .any(|packet| packet.commitment != parent_commitment)
         {
             return Err(fail(format!(
                 "mixed commitments in persisted wire packets: substrate={substrate} activation={activation} network={network} submission={parent_submission}"
@@ -399,12 +411,6 @@ pub async fn refresh(
                 .push((parent_submission, packet));
         }
     }
-
-    let Some((finalized, mut payload, retained_mass, commitment)) =
-        pipeline.process(substrate, observed)?
-    else {
-        return Ok(None);
-    };
 
     let tx = &finalized.transaction;
 
@@ -441,6 +447,7 @@ pub async fn refresh(
         ));
     }
 
+    // Serve the new outputs only after settlement and materialization.
     let generated = finalized.wire_packets(commitment);
 
     if generated.is_empty() {
@@ -461,7 +468,8 @@ pub async fn refresh(
         ));
     }
 
-    // Resolve every input before persisting or committing this submission.
+    // Resolve every input against previous QTM packets first.
+    // Fall back to Bitcoin only when no QTM parent exists.
     let client = reqwest::Client::new();
     let mut prevouts = Vec::with_capacity(tx.input.len());
 
@@ -489,8 +497,7 @@ pub async fn refresh(
                 }
 
                 if resolved.output.value.to_sat() != packet.value
-                    || resolved.output.script_pubkey
-                        != packet.script_pubkey
+                    || resolved.output.script_pubkey != packet.script_pubkey
                 {
                     return Err(fail(format!(
                         "resolved QTM prevout output mismatch: input={i} outpoint={outpoint}"
@@ -545,9 +552,6 @@ pub async fn refresh(
                 ResolvedPrevout {
                     outpoint: *outpoint,
                     output: parent_output.clone(),
-
-                    // Zero identifies an external Bitcoin prevout,
-                    // not a QTM submission.
                     submission: 0,
                     commitment: [0u8; 32],
                 }
@@ -564,7 +568,7 @@ pub async fn refresh(
         prevouts.push(resolved);
     }
 
-    // Build the PSBT only after all Bitcoin prevouts have been resolved.
+    // Build the PSBT after resolving all previous outputs.
     let mut psbt = BitcoinPsbt::from_settlement(&finalized, prevouts)
         .map_err(|e| {
             fail(format!(
@@ -591,7 +595,7 @@ pub async fn refresh(
         packet_bytes.extend_from_slice(&body);
     }
 
-    // Persist the current submission.
+    // Persist under the exact ordinal returned by Miner::submit().
     persist_wirepackets(
         substrate,
         activation,
@@ -640,7 +644,7 @@ pub async fn refresh(
         psbt.unsigned_txid(),
     );
 
-    // Sign the PSBT using the finalized settlement receipt.
+    // Sign using the finalized settlement receipt.
     let settlementreceipt = finalized
         .receipt
         .as_ref()
@@ -717,14 +721,12 @@ pub async fn refresh(
                 ))
             })?;
 
-        // Apply the signature witness to the transaction.
         signed_transaction.input[index].script_sig =
             payload_input.script_sig.clone();
 
         signed_transaction.input[index].witness =
             payload_input.witness.clone();
 
-        // Finalize the PSBT input internally.
         psbt.psbt.inputs[index].final_script_sig =
             Some(payload_input.script_sig.clone());
 
@@ -751,12 +753,6 @@ pub async fn refresh(
         "bitcoin_broadcast=submitted submission={submission} txid={broadcast_txid}",
     );
 
-    // Commit the submission after signing and Electrum enqueue succeed.
-    pipeline
-        .miner
-        .submissions
-        .insert(substrate.to_owned(), submission);
-
     println!(
         "bitcoin_psbt=signed submission={submission} txid={broadcast_txid}",
     );
@@ -767,13 +763,13 @@ pub async fn refresh(
     }
 
     Ok(Some((
-    finalized,
-    psbt,
-    retained_mass,
-    commitment,
-)))
+        finalized,
+        psbt,
+        retained_mass,
+        commitment,
+        submission,
+    )))
 }
-
 
 pub fn decode_wirepackets(
     bytes: &[u8],
