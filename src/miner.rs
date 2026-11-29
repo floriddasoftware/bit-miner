@@ -94,16 +94,9 @@ impl Miner {
         depth: &Depth,
         provided_seed: Option<&[u8]>,
     ) -> Result<(Heritage, u64), io::Error> {
-        let clip = self.clip(substrate).ok_or_else(|| {
+        self.clip(substrate).ok_or_else(|| {
             not_found(format!("active clip not found: {substrate}"))
         })?;
-
-        if clip.activation != activation {
-            return Err(not_found(format!(
-                "activation mismatch: substrate={} requested={} active={}",
-                substrate, activation, clip.activation,
-            )));
-        }
 
         let transaction = QuantumTransaction::send(
             substrate,
@@ -114,7 +107,6 @@ impl Miner {
             PersistedEvent::Exile(event) => {
                 event.heritage.state.activations()
             }
-
             PersistedEvent::Transit(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
