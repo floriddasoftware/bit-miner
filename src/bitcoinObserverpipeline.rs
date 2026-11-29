@@ -1,4 +1,3 @@
-
 use qp_hd::{
     commands::qtm_open_manifold_until,
     protocol_id::LockedStructure,
