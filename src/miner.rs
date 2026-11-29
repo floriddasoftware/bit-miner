@@ -1,4 +1,3 @@
-
 use std::io;
 
 use qtm_graph::graph::{
