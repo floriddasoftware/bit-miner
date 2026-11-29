@@ -1,4 +1,3 @@
-
 use qp_hd::{
     commands::qtm_open_manifold_until,
     protocol_id::LockedStructure,
@@ -109,25 +108,13 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
-        let activation = self
-            .miner
+        self.miner
             .clip(substrate)
-            .map(|clip| clip.activation)
             .ok_or_else(|| {
                 SettlementError::Backend(format!(
                     "no active miner clip for substrate={substrate}",
                 ))
             })?;
-
-        if activation != self.activation {
-            return Err(SettlementError::Backend(format!(
-                "miner clip activation mismatch: substrate={} requested={} active={} network={}",
-                substrate,
-                self.activation,
-                activation,
-                self.network,
-            )));
-        }
 
         let pre_settlement =
             qtm_open_manifold_until(substrate, self.activation);
@@ -142,7 +129,7 @@ impl BitcoinObservationPipeline {
             .miner
             .submit(
                 substrate,
-                activation,
+                self.activation,
                 pre_settlement.state,
                 &depth,
                 None,
@@ -151,7 +138,7 @@ impl BitcoinObservationPipeline {
                 SettlementError::Backend(format!(
                     "miner transit failed: substrate={} activation={} network={}: {}",
                     substrate,
-                    activation,
+                    self.activation,
                     self.network,
                     error,
                 ))
@@ -161,7 +148,7 @@ impl BitcoinObservationPipeline {
             SettlementError::Backend(format!(
                 "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
                 substrate,
-                activation,
+                self.activation,
                 self.network,
                 error,
             ))
