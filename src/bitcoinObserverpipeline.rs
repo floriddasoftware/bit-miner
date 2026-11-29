@@ -1,14 +1,12 @@
+
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
     qp44::QP44Event,
     PersistedEvent,
 };
-use qtm_graph::graph::{
-    frame::Depth,
-    scale::Scale,
-};
-use quantom_value::{Heritage, QuantPerm};
+use qtm_graph::graph::scale::Scale;
+use quantom_value::QuantPerm;
 
 use crate::broadcast::ElectrumBroadcastService;
 
@@ -101,7 +99,7 @@ impl BitcoinObservationPipeline {
         substrate: &str,
         observed: ObservedBitcoinTransaction,
     ) -> Result<
-        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32], u64)>,
+        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
         SettlementError,
     > {
         if !self.chain.active {
@@ -116,9 +114,9 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        // Resolve the persisted submission constant before collecting inputs.
-        let constant = self
-            .miner
+        // Miner is the sole authority that resolves the submission constant.
+        // Drop the returned borrow immediately; ownership is transferred below.
+        self.miner
             .submit(substrate, self.activation)
             .map_err(|error| {
                 SettlementError::Backend(format!(
@@ -130,19 +128,33 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
+        // Take ownership of the transaction so its non-Clone constant
+        // and authentic Heritage can be consumed by this pipeline.
+        let transaction = self
+            .miner
+            .transaction
+            .take()
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "miner submission did not retain its transaction".into(),
+                )
+            })?;
+
+        let constant = transaction.constant;
+
         // The exile event is the authoritative source for this settlement.
-        let (pre_settlement, heritage, submission_ordinal) = match constant {
-            PersistedEvent::Exile(event) => (
-                &event.heritage.state,
-                event.heritage,
-                event.heritage.state.activations(),
-            ),
+        let event = match constant {
+            PersistedEvent::Exile(event) => event,
             PersistedEvent::Transit(_) => {
                 return Err(SettlementError::Backend(
                     "submission root must resolve to an exile constant".into(),
                 ));
             }
         };
+
+        // Capture the ordinal before moving the authentic Heritage.
+        // It is needed internally by SettlementEngine during materialization.
+        let submission_ordinal = event.heritage.state.activations();
 
         let submission_index =
             usize::try_from(submission_ordinal).map_err(|error| {
@@ -155,11 +167,15 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
+        // Collect inputs while the exile manifold is still available.
+        // The event is locally owned, so this does not overlap a borrow
+        // of self.miner. The collector is accessed through its own field.
         let (bitcoin_inputs, retained_mass, depth) =
-            self.bitcoin_inputs(&observed, pre_settlement)?;
+            self.utxo.collect(&observed, &event.heritage.state)?;
 
+        // Move the authentic Heritage into the graph direction.
         let direction = Miner::direction(
-            heritage,
+            event.heritage,
             Scale::Global,
         );
 
@@ -208,7 +224,6 @@ impl BitcoinObservationPipeline {
             payload,
             retained_mass,
             commitment,
-            submission_ordinal,
         )))
     }
 
@@ -217,7 +232,7 @@ impl BitcoinObservationPipeline {
         &mut self,
         observed: &ObservedBitcoinTransaction,
         manifold: &QuantPerm,
-    ) -> Result<(Vec<BitcoinInput>, u128, Depth), SettlementError> {
+    ) -> Result<(Vec<BitcoinInput>, u128, qtm_graph::graph::frame::Depth), SettlementError> {
         self.utxo.collect(observed, manifold)
     }
 
