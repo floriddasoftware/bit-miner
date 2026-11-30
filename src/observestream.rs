@@ -20,6 +20,7 @@ use qp_hd::{
     commands::{
         load_budget,
         load_wirepackets,
+        persist_input,
         persist_wirepackets,
         substrate_root,
         wirepackets_path,
