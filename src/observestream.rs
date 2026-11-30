@@ -1,7 +1,11 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     error::Error,
+    fs,
+    io,
+    path::PathBuf,
     str::FromStr,
+    sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock},
 };
 
 use bitcoin::{
@@ -13,7 +17,13 @@ use bitcoin::{
 
 use futures_util::{SinkExt, StreamExt};
 use qp_hd::{
-    commands::{load_budget, load_wirepackets, persist_wirepackets},
+    commands::{
+        load_budget,
+        load_wirepackets,
+        persist_wirepackets,
+        substrate_root,
+        wirepackets_path,
+    },
     pathsregistry::CoinType,
 };
 use serde_json::Value;
@@ -299,20 +309,111 @@ fn packet_outpoint(packet: &WirePacket) -> OutPoint {
     OutPoint::new(packet.txid(), packet.vout())
 }
 
-/// Validates the clip and budget, processes the observation via `pipeline.process()`,
-/// persists and reloads wire packets at `submission`, builds `ParentIndex`, resolves
-/// prevouts, verifies the settlement receipt's signing coordinate against its script,
-/// prepares and signs the PSBT, and broadcasts the Bitcoin transaction and QTM wire packets.
+fn submission_counter_file(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+) -> PathBuf {
+    wirepackets_path(substrate, activation, network, 0)
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            substrate_root()
+                .join(substrate)
+                .join("activations")
+                .join(activation.to_string())
+                .join("network")
+                .join(network)
+                .join("wirepackets")
+        })
+        .join(".submission_sequence")
+}
+
+fn load_persisted_sequence(path: &PathBuf) -> Result<u64, SettlementError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
+            fail(format!(
+                "corrupt persisted submission sequence at {}: {e}",
+                path.display(),
+            ))
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(fail(format!(
+            "failed to read persisted submission sequence at {}: {e}",
+            path.display(),
+        ))),
+    }
+}
+
+fn store_persisted_sequence(path: &PathBuf, value: u64) -> Result<(), SettlementError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            fail(format!(
+                "failed to create wirepackets directory {}: {e}",
+                parent.display(),
+            ))
+        })?;
+    }
+
+    fs::write(path, value.to_string()).map_err(|e| {
+        fail(format!(
+            "failed to persist submission sequence at {}: {e}",
+            path.display(),
+        ))
+    })
+}
+
+fn next_persisted_submission(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+) -> Result<u64, SettlementError> {
+    static GATE_LOCKS: OnceLock<Mutex<HashMap<(String, u64, String), AtomicU64>>> =
+        OnceLock::new();
+    let registry = GATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let key = (substrate.to_owned(), activation, network.to_owned());
+    let seq_path = submission_counter_file(substrate, activation, network);
+
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let counter = map.entry(key).or_insert_with(|| {
+        let initial = load_persisted_sequence(&seq_path).unwrap_or(0);
+        AtomicU64::new(initial)
+    });
+
+    let disk_value = load_persisted_sequence(&seq_path)?;
+    let mem_value = counter.load(Ordering::SeqCst);
+    let base = disk_value.max(mem_value);
+
+    let next = base.checked_add(1).ok_or_else(|| {
+        fail(format!(
+            "submission sequence overflow: substrate={substrate} activation={activation} network={network}"
+        ))
+    })?;
+
+    store_persisted_sequence(&seq_path, next)?;
+    counter.store(next, Ordering::SeqCst);
+
+    Ok(next)
+}
+
+/// Validates the clip and budget, advances the persisted sequential submission
+/// gate before calling `pipeline.process()`, enforces `submission <= budget.max_events`,
+/// persists and reloads wire packets at `wirepackets/<submission>`, builds `ParentIndex`,
+/// resolves prevouts, verifies the settlement receipt's signing coordinate against
+/// its script, prepares and signs the PSBT, and broadcasts the Bitcoin transaction
+/// and QTM wire packets.
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
 ) -> PipelineOutcome {
-    // The pipeline owns the activation selector.
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
 
-    // Validate clip existence without using its activation as authority.
     pipeline
         .miner
         .clip(substrate)
@@ -336,31 +437,26 @@ pub async fn refresh(
             ))
         })?;
 
-    // 1. Resolve submission from pipeline.process() (Miner is sole ordinal authority).
+    // Persisted pre-processing submission gate: increments once per observation
+    // attempt across refresh() calls and blocks pipeline.process() once exhausted.
+    let submission = next_persisted_submission(substrate, activation, &network)?;
+
+    if submission > budget.max_events {
+        return Err(fail(format!(
+            "submission budget exhausted before processing: substrate={substrate} activation={activation} network={network} submission={submission} max={}",
+            budget.max_events,
+        )));
+    }
+
     let Some((
         finalized,
         mut payload,
         retained_mass,
         commitment,
-        submission,
     )) = pipeline.process(substrate, observed)?
     else {
         return Ok(None);
     };
-
-    // 2. Validate submission against the budget bound.
-    if submission == 0 {
-        return Err(fail(format!(
-            "invalid root-resolved submission ordinal: substrate={substrate} activation={activation} network={network} submission={submission}"
-        )));
-    }
-
-    if submission > budget.max_events {
-        return Err(fail(format!(
-            "submission exceeds budget: substrate={substrate} activation={activation} network={network} submission={submission} max={}",
-            budget.max_events,
-        )));
-    }
 
     let tx = &finalized.transaction;
 
@@ -397,7 +493,7 @@ pub async fn refresh(
         ));
     }
 
-    // 3. Generate packet_bytes for the single submission.
+    // Generate packet bytes for this submission.
     let generated = finalized.wire_packets(commitment);
 
     if generated.is_empty() {
@@ -436,7 +532,7 @@ pub async fn refresh(
         packet_bytes.extend_from_slice(&body);
     }
 
-    // 4. Persist one packet object at the submission ordinal.
+    // Persist directly at wirepackets/<submission> with no extra budget-unit directories.
     persist_wirepackets(
         substrate,
         activation,
@@ -450,7 +546,7 @@ pub async fn refresh(
         ))
     })?;
 
-    // 5. Load persisted packets downstream (only after persistence).
+    // Reload from the persisted submission file downstream.
     let persisted_bytes = load_wirepackets(
         substrate,
         activation,
@@ -463,7 +559,7 @@ pub async fn refresh(
         ))
     })?;
 
-    // 6. Decode and validate persisted packets.
+    // Decode and validate persisted packets.
     let wire_packets = decode_wirepackets(&persisted_bytes)?;
 
     let first_commitment = wire_packets
@@ -492,7 +588,7 @@ pub async fn refresh(
         ));
     }
 
-    // 7. Build ParentIndex from the persisted packets without replicated copies.
+    // Build ParentIndex from the persisted packets.
     let mut parents = ParentIndex::new();
 
     for packet in &wire_packets {
@@ -509,7 +605,7 @@ pub async fn refresh(
         persisted_bytes.len(),
     );
 
-    // 8. Resolve prevouts against QTM ParentIndex first, then Bitcoin fallback.
+    // Resolve prevouts against QTM ParentIndex first, then Bitcoin fallback.
     let client = reqwest::Client::new();
     let mut prevouts = Vec::with_capacity(tx.input.len());
 
@@ -517,7 +613,6 @@ pub async fn refresh(
         let outpoint = &input.previous_output;
 
         let resolved = match parents.get(outpoint).map(Vec::as_slice) {
-            // Parent was created by a previous QTM submission.
             Some([(parent_submission, packet)]) => {
                 let resolved = ResolvedPrevout {
                     outpoint: packet.outpoint,
@@ -553,7 +648,6 @@ pub async fn refresh(
                 )));
             }
 
-            // Parent is not in QTM persistence. Resolve it from Bitcoin.
             None => {
                 let parent_txid = outpoint.txid;
 
@@ -608,7 +702,7 @@ pub async fn refresh(
         prevouts.push(resolved);
     }
 
-    // 9. Prepare PSBT using the finalized settlement and resolved prevouts.
+    // Prepare PSBT using the finalized settlement and resolved prevouts.
     let mut psbt = BitcoinPsbt::from_settlement(&finalized, prevouts)
         .map_err(|e| {
             fail(format!(
@@ -621,7 +715,8 @@ pub async fn refresh(
         psbt.unsigned_txid(),
     );
 
-    // Sign using the finalized settlement receipt's heritage state and QTM coordinate.
+    // Sign using the finalized settlement receipt's heritage state
+    // and QTM coordinate.
     let settlementreceipt = finalized
         .receipt
         .as_ref()
