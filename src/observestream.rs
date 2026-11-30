@@ -458,7 +458,7 @@ pub async fn refresh(
         return Ok(None);
     };
 
-    let tx = &finalized.transaction;
+        let tx = &finalized.transaction;
 
     // Validate materialized inputs.
     if payload.inputs.len() != tx.input.len()
@@ -473,6 +473,39 @@ pub async fn refresh(
         return Err(fail(
             "materialized inputs do not match finalized transaction",
         ));
+    }
+
+    // Persist finalized Bitcoin inputs behind this submission ordinal.
+    //
+    // Each input is persisted independently:
+    //
+    // wirepackets/<submission>/inputs/<input_index>/input
+    // wirepackets/<submission>/inputs/<input_index>/vout/<vout>
+    for (input_index, input) in payload.inputs.iter().enumerate() {
+        let witness = input
+            .witness
+            .iter()
+            .map(|item| item.to_vec())
+            .collect::<Vec<Vec<u8>>>();
+
+        persist_input(
+            substrate,
+            activation,
+            &network,
+            submission,
+            input_index,
+            &input.previous_output.txid.to_string(),
+            input.previous_output.vout,
+            input.value,
+            input.script_sig.as_bytes(),
+            &witness,
+            input.sequence.to_consensus_u32(),
+        )
+        .map_err(|e| {
+            fail(format!(
+                "Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
+            ))
+        })?;
     }
 
     // Validate materialized outputs.
