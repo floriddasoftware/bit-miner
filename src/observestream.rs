@@ -23,6 +23,7 @@ use qp_hd::{
         persist_input,
         persist_wirepackets,
         substrate_root,
+        wirepackets_file_path,
         wirepackets_path,
     },
     pathsregistry::CoinType,
@@ -404,10 +405,11 @@ fn next_persisted_submission(
 
 /// Validates the clip and budget, advances the persisted sequential submission
 /// gate before calling `pipeline.process()`, enforces `submission <= budget.max_events`,
-/// persists and reloads wire packets at `wirepackets/<submission>`, builds `ParentIndex`,
-/// resolves prevouts, verifies the settlement receipt's signing coordinate against
-/// its script, prepares and signs the PSBT, and broadcasts the Bitcoin transaction
-/// and QTM wire packets.
+/// persists Bitcoin inputs under the submission directory, persists serialized
+/// WirePackets at `wirepackets/<submission>/wirepackets`, reloads and validates
+/// the persisted packets, builds `ParentIndex`, resolves prevouts, verifies
+/// the settlement receipt's signing coordinate against its script, prepares
+/// and signs the PSBT, and broadcasts the Bitcoin transaction and QTM packets.
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
@@ -567,32 +569,64 @@ pub async fn refresh(
         packet_bytes.extend_from_slice(&body);
     }
 
-    // Persist directly at wirepackets/<submission> with no extra budget-unit directories.
-    persist_wirepackets(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &packet_bytes,
-    )
+    // Persist serialized WirePackets inside the submission directory.
+//
+// Submission directory:
+// wirepackets/<submission>/
+//
+// Serialized packet file:
+// wirepackets/<submission>/wirepackets
+//
+// Input records remain inside:
+// wirepackets/<submission>/inputs/<input_index>/...
+persist_wirepackets(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &packet_bytes,
+)
+.map_err(|e| {
+    fail(format!(
+        "wire-packet persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
+
+// Verify the canonical serialized packet-file path exists as a regular file.
+let packet_file = wirepackets_file_path(
+    substrate,
+    activation,
+    &network,
+    submission,
+);
+
+let packet_metadata = fs::metadata(&packet_file)
     .map_err(|e| {
         fail(format!(
-            "wire-packet persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+            "wire-packet file verification failed: substrate={substrate} activation={activation} network={network} submission={submission} path={}: {e}",
+            packet_file.display(),
         ))
     })?;
 
-    // Reload from the persisted submission file downstream.
-    let persisted_bytes = load_wirepackets(
-        substrate,
-        activation,
-        &network,
-        submission,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "wire-packet reload failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
+if !packet_metadata.is_file() {
+    return Err(fail(format!(
+        "wire-packet persistence did not produce a regular file: substrate={substrate} activation={activation} network={network} submission={submission} path={}",
+        packet_file.display(),
+    )));
+}
+
+// Reload from the canonical persisted packet file through QP-HD.
+let persisted_bytes = load_wirepackets(
+    substrate,
+    activation,
+    &network,
+    submission,
+)
+.map_err(|e| {
+    fail(format!(
+        "wire-packet reload failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
 
     // Decode and validate persisted packets.
     let wire_packets = decode_wirepackets(&persisted_bytes)?;
