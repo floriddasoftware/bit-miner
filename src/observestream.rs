@@ -27,6 +27,7 @@ use qp_hd::{
     },
     pathsregistry::CoinType,
 };
+
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
