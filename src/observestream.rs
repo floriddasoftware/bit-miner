@@ -21,6 +21,7 @@ use qp_hd::{
         load_budget,
         load_wirepackets,
         persist_input,
+        persist_psbt,
         persist_wirepackets,
         substrate_root,
         wirepackets_file_path,
@@ -778,6 +779,56 @@ let persisted_bytes = load_wirepackets(
                 "Bitcoin PSBT preparation failed: {e}"
             ))
         })?;
+        
+        // Persist the unsigned PSBT behind the finalized submission ordinal.
+//
+// Storage:
+//
+// wirepackets/<submission>/psbt
+//
+// This is the PSBT constructed from the finalized settlement.
+// Final signatures and witness data are added to the PSBT later.
+let psbt_bytes = psbt.psbt.serialize();
+
+persist_psbt(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &psbt_bytes,
+)
+.map_err(|e| {
+    fail(format!(
+        "Bitcoin PSBT persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
+
+let psbt_file = qp_hd::commands::psbt_file_path(
+    substrate,
+    activation,
+    &network,
+    submission,
+);
+
+let psbt_metadata = fs::metadata(&psbt_file)
+    .map_err(|e| {
+        fail(format!(
+            "Bitcoin PSBT file verification failed: substrate={substrate} activation={activation} network={network} submission={submission} path={}: {e}",
+            psbt_file.display(),
+        ))
+    })?;
+
+if !psbt_metadata.is_file() {
+    return Err(fail(format!(
+        "Bitcoin PSBT persistence did not produce a regular file: substrate={substrate} activation={activation} network={network} submission={submission} path={}",
+        psbt_file.display(),
+    )));
+}
+
+println!(
+    "bitcoin_psbt=persisted submission={submission} bytes={}",
+    psbt_bytes.len(),
+);
 
     println!(
         "bitcoin_psbt=prepared submission={submission} unsigned_txid={}",
