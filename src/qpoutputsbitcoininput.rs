@@ -1,4 +1,3 @@
-
 use std::{
     error::Error,
     fmt,
@@ -223,110 +222,119 @@ impl BitcoinInput {
         (retained, input)
     }
 
-    /// Fill and sign a native SegWit P2WPKH input.
-    #[inline]
-    pub fn sign(
-        &mut self,
-        manifold: &QuantPerm,
-        private_key: [u8; 32],
-        transaction: &bitcoin::Transaction,
-        input_index: usize,
-        previous_output_value: u64,
-        previous_output_script: &ScriptBuf,
-    ) -> Result<Retain, SigningError> {
-        let transaction_input =
-            transaction.input.get(input_index).ok_or(
-                SigningError::InputIndexOutOfRange {
-                    index: input_index,
-                    input_count: transaction.input.len(),
-                },
-            )?;
+/// Fill and sign a native SegWit P2WPKH input.
+#[inline]
+pub fn sign(
+    &mut self,
+    manifold: &QuantPerm,
+    private_key: [u8; 32],
+    transaction: &bitcoin::Transaction,
+    input_index: usize,
+    previous_output_value: u64,
+    previous_output_script: &ScriptBuf,
+) -> Result<Retain, SigningError> {
+    let transaction_input =
+        transaction.input.get(input_index).ok_or(
+            SigningError::InputIndexOutOfRange {
+                index: input_index,
+                input_count: transaction.input.len(),
+            },
+        )?;
 
-        if transaction_input.previous_output != self.previous_output {
-            return Err(
-                SigningError::PreviousOutputMismatch {
-                    index: input_index,
-                },
-            );
-        }
+    // Validate the transaction input against the materialized payload.
+    if transaction_input.previous_output != self.previous_output {
+        return Err(
+            SigningError::PreviousOutputMismatch {
+                index: input_index,
+            },
+        );
+    }
 
-        let secret_key =
-            SecretKey::from_slice(&private_key).map_err(
-                |error| {
-                    SigningError::InvalidPrivateKey(
-                        error.to_string(),
-                    )
-                },
-            )?;
+    // Derive the signing key.
+    let secret_key =
+        SecretKey::from_slice(&private_key).map_err(
+            |error| {
+                SigningError::InvalidPrivateKey(
+                    error.to_string(),
+                )
+            },
+        )?;
 
-        let secp = Secp256k1::new();
+    let secp = Secp256k1::new();
 
-        let secp_public_key =
-            SecpPublicKey::from_secret_key(
-                &secp,
-                &secret_key,
-            );
+    let secp_public_key =
+        SecpPublicKey::from_secret_key(
+            &secp,
+            &secret_key,
+        );
 
-        let public_key = PublicKey::new(secp_public_key);
-        let public_key_bytes = public_key.to_bytes();
+    let public_key = PublicKey::new(secp_public_key);
+    let public_key_bytes = public_key.to_bytes();
 
-        self.script_sig = ScriptBuf::new();
-        self.witness = Witness::new();
+    // Verify that the supplied private key controls
+    // the previous output before modifying this input.
+    let pubkey_hash =
+        bitcoin::WPubkeyHash::hash(&public_key_bytes);
 
-        let retained = self.deep(manifold, input_index);
+    let expected_script =
+        ScriptBuf::new_p2wpkh(&pubkey_hash);
 
-        let pubkey_hash =
-            bitcoin::WPubkeyHash::hash(&public_key_bytes);
+    if previous_output_script != &expected_script {
+        return Err(
+            SigningError::PreviousOutputScriptMismatch {
+                index: input_index,
+            },
+        );
+    }
 
-        let expected_script =
-            ScriptBuf::new_p2wpkh(&pubkey_hash);
+    // Calculate retained state without mutating the input.
+    let retained = self.deep(manifold, input_index);
 
-        if previous_output_script != &expected_script {
-            return Err(
-                SigningError::PreviousOutputScriptMismatch {
-                    index: input_index,
-                },
-            );
-        }
-
-        let sighash = SighashCache::new(transaction)
-            .p2wpkh_signature_hash(
-                input_index,
-                previous_output_script,
-                Amount::from_sat(previous_output_value),
-                EcdsaSighashType::All,
+    // Construct the signature hash for this transaction input.
+    let sighash = SighashCache::new(transaction)
+        .p2wpkh_signature_hash(
+            input_index,
+            previous_output_script,
+            Amount::from_sat(previous_output_value),
+            EcdsaSighashType::All,
+        )
+        .map_err(|error| {
+            SigningError::Sighash(
+                error.to_string(),
             )
+        })?;
+
+    let message =
+        Message::from_slice(&sighash.to_byte_array())
             .map_err(|error| {
-                SigningError::Sighash(
+                SigningError::InvalidMessage(
                     error.to_string(),
                 )
             })?;
 
-        let message =
-            Message::from_slice(&sighash.to_byte_array())
-                .map_err(|error| {
-                    SigningError::InvalidMessage(
-                        error.to_string(),
-                    )
-                })?;
+    // Sign the validated message.
+    let signature =
+        secp.sign_ecdsa(&message, &secret_key);
 
-        let signature =
-            secp.sign_ecdsa(&message, &secret_key);
+    let mut signature_bytes =
+        signature.serialize_der().to_vec();
 
-        let mut signature_bytes =
-            signature.serialize_der().to_vec();
+    signature_bytes.push(
+        EcdsaSighashType::All as u8,
+    );
 
-        signature_bytes.push(
-            EcdsaSighashType::All as u8,
-        );
+    // Build the final native SegWit witness locally.
+    let witness = Witness::from_slice(&[
+        signature_bytes.as_slice(),
+        public_key_bytes.as_slice(),
+    ]);
 
-        self.witness = Witness::from_slice(&[
-            signature_bytes.as_slice(),
-            public_key_bytes.as_slice(),
-        ]);
+    // Commit signing state only after successful signing.
+    self.script_sig = ScriptBuf::new();
+    self.witness = witness;
 
-        Ok(retained)
-    }
+    Ok(retained)
+ }
 }
 
 impl PayloadComponent for BitcoinInput {
