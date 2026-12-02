@@ -37,7 +37,7 @@ pub struct ResolvedPrevout {
 /// Loads the persisted WirePackets for the given submission directory,
 /// indexes them by outpoint, and resolves each transaction input's
 /// `previous_output` against that index.
-struct PrevoutResolver {
+pub struct PrevoutResolver {
     /// submission ordinal that owns the persisted packet file
     submission: u64,
     /// parent packets indexed by the outpoint they describe
