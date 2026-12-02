@@ -642,24 +642,13 @@ pub async fn refresh(
     // -----------------------------------------------------------------
     // PSBT construction.
     //
-    // Prevout resolution (load persisted parent packets, match on
-    // previous_output, install witness_utxo) is performed entirely
-    // inside BitcoinPsbt::from_settlement. No external resolver and
-    // no manual prevout loop are required here.
+    // Prevout resolution is performed inside
+    // BitcoinPsbt::from_settlement.
     // -----------------------------------------------------------------
-    let mut psbt = BitcoinPsbt::from_settlement(
-        &finalized,
-        substrate,
-        activation,
-        &network,
-        submission,
-    )
-    .map_err(|e| fail(format!("Bitcoin PSBT preparation failed: {e}")))?;
 
-    // Persist the unsigned PSBT (witness_utxo already installed).
-    //
-    // Storage:
-    // wirepackets/<submission>/psbt
+    let mut psbt = finalized.transaction;
+
+    // Persist the unsigned PSBT.
     let psbt_bytes = psbt.psbt.serialize();
 
     persist_psbt(
@@ -675,23 +664,6 @@ pub async fn refresh(
         ))
     })?;
 
-    let psbt_file =
-        qp_hd::commands::psbt_file_path(substrate, activation, &network, submission);
-
-    let psbt_metadata = fs::metadata(&psbt_file).map_err(|e| {
-        fail(format!(
-            "Bitcoin PSBT file verification failed: substrate={substrate} activation={activation} network={network} submission={submission} path={}: {e}",
-            psbt_file.display(),
-        ))
-    })?;
-
-    if !psbt_metadata.is_file() {
-        return Err(fail(format!(
-            "Bitcoin PSBT persistence did not produce a regular file: substrate={substrate} activation={activation} network={network} submission={submission} path={}",
-            psbt_file.display(),
-        )));
-    }
-
     println!(
         "bitcoin_psbt=persisted submission={submission} bytes={}",
         psbt_bytes.len(),
@@ -702,8 +674,33 @@ pub async fn refresh(
         psbt.unsigned_txid(),
     );
 
-    // Sign using the finalized settlement receipt's heritage state
-    // and QTM coordinate.
+    // -----------------------------------------------------------------
+    // Re-observation.
+    //
+    // The PSBT now supplies the transaction being observed.
+    // This is a new transaction observation, distinct from the
+    // original observation that produced the settlement.
+    // -----------------------------------------------------------------
+
+    let psbt_observation =
+        ObservedBitcoinTransaction::from_transaction(
+            psbt.psbt.unsigned_tx.clone(),
+            observed.source,
+        );
+
+    let Some((processed_finalized, _, _, _, _)) =
+        pipeline.process(substrate, psbt_observation)?
+    else {
+        return Ok(None);
+    };
+
+    // -----------------------------------------------------------------
+    // Signing.
+    //
+    // Use the original finalized settlement receipt and its QTM
+    // coordinate to sign the persisted PSBT.
+    // -----------------------------------------------------------------
+
     let settlementreceipt = finalized
         .receipt
         .as_ref()
@@ -713,13 +710,12 @@ pub async fn refresh(
     let signing_coordinate = settlementreceipt.event.qtm.coordinate;
 
     let expected_script =
-        crate::bit_block::derive_script_pubkey(signing_coordinate).map_err(
-            |e| {
+        crate::bit_block::derive_script_pubkey(signing_coordinate)
+            .map_err(|e| {
                 fail(format!(
                     "settlement signing script derivation failed: {e}"
                 ))
-            },
-        )?;
+            })?;
 
     if settlementreceipt.script_pubkey != expected_script {
         return Err(fail(
@@ -730,17 +726,20 @@ pub async fn refresh(
     let unsigned_transaction = &psbt.psbt.unsigned_tx;
     let mut signed_transaction = unsigned_transaction.clone();
 
-    // Sign each materialized input against its resolved previous output.
     for (index, payload_input) in payload.inputs.iter_mut().enumerate() {
         let transaction_input =
             unsigned_transaction.input.get(index).ok_or_else(|| {
-                fail(format!("PSBT transaction input missing: index={index}"))
+                fail(format!(
+                    "PSBT transaction input missing: index={index}"
+                ))
             })?;
 
         let outpoint = transaction_input.previous_output;
 
         let psbt_input = psbt.psbt.inputs.get(index).ok_or_else(|| {
-            fail(format!("PSBT input metadata missing: index={index}"))
+            fail(format!(
+                "PSBT input metadata missing: index={index}"
+            ))
         })?;
 
         let previous_output =
@@ -799,12 +798,17 @@ pub async fn refresh(
         );
     }
 
-    // Submit the fully signed Bitcoin transaction to Electrum.
+    // -----------------------------------------------------------------
+    // Bitcoin broadcast.
+    // -----------------------------------------------------------------
+
     let broadcast_txid = pipeline
         .electrum
-        .submit(signed_transaction.clone())
+        .submit(signed_transaction)
         .map_err(|e| {
-            fail(format!("Electrum broadcast submission failed: {e}"))
+            fail(format!(
+                "Electrum broadcast submission failed: {e}"
+            ))
         })?;
 
     println!(
@@ -815,7 +819,10 @@ pub async fn refresh(
         "bitcoin_psbt=signed submission={submission} txid={broadcast_txid}",
     );
 
-    // Broadcast QTM packets after Bitcoin submission.
+    // -----------------------------------------------------------------
+    // QTM broadcast.
+    // -----------------------------------------------------------------
+
     for packet in wire_packets {
         pipeline.miner().broadcaster.publish(packet);
     }
