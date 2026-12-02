@@ -19,6 +19,7 @@ use qp_hd::{
         load_budget,
         load_wirepackets,
         persist_input,
+        persist_outputs,
         persist_psbt,
         persist_wirepackets,
         substrate_root,
@@ -706,10 +707,10 @@ println!(
     // BitcoinPsbt::from_settlement.
     // -----------------------------------------------------------------
 
-    let mut observedtransaction =
-    ObservedBitcoinTransaction::from_transaction(
-        &tx,
-        observed.source.clone(),
+    let observedtransaction =
+    ObservedBitcoinTransaction::from_observedtransaction(
+        tx.clone(),
+        observed.source,
     );
 
 let unsigned_tx = &observedtransaction.transaction;
@@ -802,7 +803,7 @@ println!(
     "========== BITCOIN PSBT RE-OBSERVATION =========="
 );
 
-let Some((processed_finalized, payload, _, _, _)) =
+let Some((processed_finalized, payload, _, _)) =
     pipeline.process(substrate, observedtransaction)?
 else {
     println!(
