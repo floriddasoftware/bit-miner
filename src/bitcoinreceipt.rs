@@ -1,4 +1,3 @@
-
 use bitcoin::ScriptBuf;
 use qp_hd::{
     protocol_id::LockedStructure,
@@ -11,7 +10,7 @@ pub struct SettlementReceipt {
     pub event: PQ44Event,
     pub state: SettlementState,
     pub locked: LockedStructure,
-    pub script_pubkey: ScriptBuf,
+    pub script_sig: ScriptBuf,
 }
 
 impl SettlementReceipt {
@@ -20,13 +19,13 @@ impl SettlementReceipt {
         event: PQ44Event,
         state: SettlementState,
         locked: LockedStructure,
-        script_pubkey: ScriptBuf,
+        script_sig: ScriptBuf,
     ) -> Self {
         Self {
             event,
             state,
             locked,
-            script_pubkey,
+            script_sig,
         }
     }
 
