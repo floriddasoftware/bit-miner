@@ -445,79 +445,139 @@ pub async fn refresh(
         )));
     }
 
-    let Some((finalized, mut payload, retained_mass, commitment)) =
-        pipeline.process(substrate, observed)?
-    else {
-        return Ok(None);
+    
+let Some((finalized, mut payload, retained_mass, commitment)) =
+    pipeline.process(substrate, observed)?
+else {
+    return Ok(None);
+};
+
+let tx = &finalized.transaction;
+
+// Validate materialized inputs.
+if payload.inputs.len() != tx.input.len()
+    || payload
+        .inputs
+        .iter()
+        .zip(&tx.input)
+        .any(|(payload_input, tx_input)| {
+            payload_input.previous_output != tx_input.previous_output
+        })
+{
+    return Err(fail(
+        "materialized inputs do not match finalized transaction",
+    ));
+}
+
+// Persist finalized Bitcoin inputs behind this submission ordinal.
+//
+// wirepackets/<submission>/inputs/<input_index>/input
+// wirepackets/<submission>/inputs/<input_index>/vout/<vout>
+for (input_index, input) in payload.inputs.iter().enumerate() {
+    let witness = input
+        .witness
+        .iter()
+        .map(|item| item.to_vec())
+        .collect::<Vec<Vec<u8>>>();
+
+    persist_input(
+        substrate,
+        activation,
+        &network,
+        submission,
+        input_index,
+        &input.previous_output.txid.to_string(),
+        input.previous_output.vout,
+        input.value,
+        input.script_sig.as_bytes(),
+        &witness,
+        input.sequence.to_consensus_u32(),
+    )
+    .map_err(|e| {
+        fail(format!(
+            "Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
+        ))
+    })?;
+}
+
+// Validate materialized outputs against the finalized transaction.
+if payload.outputs.len() != tx.output.len()
+    || payload
+        .outputs
+        .iter()
+        .zip(&tx.output)
+        .enumerate()
+        .any(|(index, (payload_output, tx_output))| {
+            payload_output.vout as usize != index
+                || payload_output.value != tx_output.value.to_sat()
+                || payload_output.script_pubkey != tx_output.script_pubkey
+        })
+{
+    return Err(fail(
+        "materialized outputs do not match finalized transaction",
+    ));
+}
+
+// Persist all finalized outputs in one output file.
+//
+// wirepackets/<submission>/outputs/outputs
+//
+// The output file contains one record per output:
+// output_index<TAB>vout<TAB>value<TAB>script_pubkey_hex
+let persisted_outputs = payload
+    .outputs
+    .iter()
+    .map(|output| {
+        (
+            output.vout,
+            output.value,
+            output.script_pubkey.as_bytes().to_vec(),
+        )
+    })
+    .collect::<Vec<(u32, u64, Vec<u8>)>>();
+
+persist_outputs(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &persisted_outputs,
+)
+.map_err(|e| {
+    fail(format!(
+        "Bitcoin output persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
+
+// Log the persisted output records.
+// Keep the beginning and end of each script visible.
+for (output_index, output) in payload.outputs.iter().enumerate() {
+    let script_hex = hex::encode(output.script_pubkey.as_bytes());
+
+    let abbreviated_script = if script_hex.len() > 16 {
+        format!(
+            "{}.....{}",
+            &script_hex[..8],
+            &script_hex[script_hex.len() - 8..],
+        )
+    } else {
+        script_hex.clone()
     };
 
-    let tx = &finalized.transaction;
+    println!(
+        "[bitcoin-output-persisted] submission={submission} output={output_index} vout={} value_sat={} script_bytes={} script_pubkey={}",
+        output.vout,
+        output.value,
+        output.script_pubkey.len(),
+        abbreviated_script,
+    );
+}
 
-    // Validate materialized inputs.
-    if payload.inputs.len() != tx.input.len()
-        || payload
-            .inputs
-            .iter()
-            .zip(&tx.input)
-            .any(|(payload_input, tx_input)| {
-                payload_input.previous_output != tx_input.previous_output
-            })
-    {
-        return Err(fail(
-            "materialized inputs do not match finalized transaction",
-        ));
-    }
+println!(
+    "bitcoin_outputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} outputs={}",
+    persisted_outputs.len(),
+);
 
-    // Persist finalized Bitcoin inputs behind this submission ordinal.
-    //
-    // Each input is persisted independently:
-    //
-    // wirepackets/<submission>/inputs/<input_index>/input
-    // wirepackets/<submission>/inputs/<input_index>/vout/<vout>
-    for (input_index, input) in payload.inputs.iter().enumerate() {
-        let witness = input
-            .witness
-            .iter()
-            .map(|item| item.to_vec())
-            .collect::<Vec<Vec<u8>>>();
-
-        persist_input(
-            substrate,
-            activation,
-            &network,
-            submission,
-            input_index,
-            &input.previous_output.txid.to_string(),
-            input.previous_output.vout,
-            input.value,
-            input.script_sig.as_bytes(),
-            &witness,
-            input.sequence.to_consensus_u32(),
-        )
-        .map_err(|e| {
-            fail(format!(
-                "Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
-            ))
-        })?;
-    }
-
-    // Validate materialized outputs.
-    if payload.outputs.len() != tx.output.len()
-        || payload
-            .outputs
-            .iter()
-            .zip(&tx.output)
-            .enumerate()
-            .any(|(index, (payload_output, tx_output))| {
-                payload_output.vout as usize != index
-                    || payload_output.value != tx_output.value.to_sat()
-                    || payload_output.script_pubkey != tx_output.script_pubkey
-            })
-    {
-        return Err(fail(
-            "materialized outputs do not match finalized transaction",
-        ));
-    }
 
     // Generate packet bytes for this submission.
     let generated = finalized.wire_packets(commitment);
@@ -742,7 +802,6 @@ println!(
     "========== BITCOIN PSBT RE-OBSERVATION =========="
 );
 
-
 let Some((processed_finalized, payload, _, _, _)) =
     pipeline.process(substrate, observedtransaction)?
 else {
@@ -754,7 +813,7 @@ else {
 };
 
 // The second pipeline process returns the authoritative
-// payload for this transition.
+// payload for this spend transition.
 let spendtxpayload = &payload;
 
 let spendtx = &processed_finalized.transaction;
@@ -773,10 +832,9 @@ println!(
 );
 
 println!(
-    "[spend-payload] inputs={} outputs={} payload_type={:?}",
+    "[spend-payload] inputs={} outputs={}",
     spendtxpayload.inputs.len(),
     spendtxpayload.outputs.len(),
-    spendtxpayload.payload_type,
 );
 
 // ---------------------------------------------------------
@@ -843,7 +901,6 @@ for (index, (payload_input, tx_input)) in spendtxpayload
     if payload_input.script_sig != tx_input.script_sig {
         return Err(fail(format!(
             "spend input scriptSig mismatch: index={index}",
-            index,
         )));
     }
 
@@ -873,12 +930,26 @@ for (index, (payload_input, tx_input)) in spendtxpayload
 // ---------------------------------------------------------
 
 for (index, output) in spendtxpayload.outputs.iter().enumerate() {
+    let script_hex = hex::encode(output.script_pubkey.as_bytes());
+
+    // Preserve the beginning and end of the script while
+    // keeping the middle out of the log.
+    let script_preview = if script_hex.len() > 16 {
+        format!(
+            "{}.....{}",
+            &script_hex[..8],
+            &script_hex[script_hex.len() - 8..],
+        )
+    } else {
+        script_hex
+    };
+
     println!(
-        "[spend-payload-output] index={index} vout={} value_sat={} script_bytes={} script_hex={}",
+        "[spend-payload-output] index={index} vout={} value_sat={} script_bytes={} script_pubkey={}",
         output.vout,
         output.value,
         output.script_pubkey.len(),
-        hex::encode(output.script_pubkey.as_bytes()),
+        script_preview,
     );
 }
 
@@ -927,6 +998,40 @@ for (index, (payload_output, tx_output)) in spendtxpayload
         tx_output.script_pubkey.len(),
     );
 }
+
+// ---------------------------------------------------------
+// Persist authoritative second-pass spend outputs.
+// ---------------------------------------------------------
+
+let spend_outputs = spendtxpayload
+    .outputs
+    .iter()
+    .map(|output| {
+        (
+            output.vout,
+            output.value,
+            output.script_pubkey.as_bytes().to_vec(),
+        )
+    })
+    .collect::<Vec<_>>();
+
+persist_outputs(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &spend_outputs,
+)
+.map_err(|e| {
+    fail(format!(
+        "spend output persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
+
+println!(
+    "bitcoin_spend_outputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} outputs={}",
+    spend_outputs.len(),
+);
 
 println!(
     "[spend-validation] submission={submission} result=passed txid={spend_txid} inputs={} outputs={}",
