@@ -1,18 +1,21 @@
+
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
-    qp44::QP44Event,
+    qp44::{Flow, QP44Event},
     PersistedEvent,
 };
+
 use qtm_graph::graph::scale::Scale;
 use quantom_value::QuantPerm;
-
-use crate::broadcast::ElectrumBroadcastService;
 
 use crate::{
     bitcoinpayload::BitcoinPayload,
     bitcoinutxocollector::BitcoinUTXOCollector,
-    broadcast::FinalizedSettlement,
+    broadcast::{
+        ElectrumBroadcastService,
+        FinalizedSettlement,
+    },
     miner::{ActiveClip, Miner},
     observebitcointransaction::ObservedBitcoinTransaction,
     qpeventreceipt::EventReceipt,
@@ -105,6 +108,10 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
+        // ---------------------------------------------------------
+        // Miner submission.
+        // ---------------------------------------------------------
+
         self.miner
             .clip(substrate)
             .ok_or_else(|| {
@@ -113,8 +120,6 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        // Miner is the sole authority that resolves the submission constant.
-        // Drop the returned borrow immediately; ownership is transferred below.
         self.miner
             .submit(substrate, self.activation)
             .map_err(|error| {
@@ -127,8 +132,7 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        // Take ownership of the transaction so its non-Clone constant
-        // and authentic Heritage can be consumed by this pipeline.
+        // Take ownership of the authentic transaction.
         let transaction = self
             .miner
             .transaction
@@ -139,47 +143,76 @@ impl BitcoinObservationPipeline {
                 )
             })?;
 
-        let constant = transaction.constant;
+        // ---------------------------------------------------------
+        // Exile observation and Bitcoin input collection.
+        //
+        // Borrow the exile event while retaining ownership of the
+        // original transaction for its subsequent receive().
+        // ---------------------------------------------------------
 
-        // The exile event is the authoritative source for this settlement.
-        let event = match constant {
-            PersistedEvent::Exile(event) => event,
-            PersistedEvent::Transit(_) => {
-                return Err(SettlementError::Backend(
-                    "submission root must resolve to an exile constant".into(),
-                ));
-            }
+        let (
+            bitcoin_inputs,
+            retained_mass,
+            depth,
+            submission_index,
+        ) = {
+            let exile = match &transaction.constant {
+                PersistedEvent::Exile(event) => event,
+
+                PersistedEvent::Transit(_) => {
+                    return Err(SettlementError::Backend(
+                        "submission root must resolve to an exile constant".into(),
+                    ));
+                }
+            };
+
+            let submission_ordinal =
+                exile.heritage.state.activations();
+
+            let submission_index =
+                usize::try_from(submission_ordinal)
+                    .map_err(|error| {
+                        SettlementError::Backend(format!(
+                            "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
+                            substrate,
+                            self.activation,
+                            self.network,
+                            error,
+                        ))
+                    })?;
+
+            // Collect Bitcoin inputs from the authentic exile manifold.
+            let (bitcoin_inputs, retained_mass, depth) =
+                self.utxo.collect(
+                    &observed,
+                    &exile.heritage.state,
+                )?;
+
+            (
+                bitcoin_inputs,
+                retained_mass,
+                depth,
+                submission_index,
+            )
         };
 
-        // Capture the ordinal before moving the authentic Heritage.
-        // It is needed internally by SettlementEngine during materialization.
-        let submission_ordinal = event.heritage.state.activations();
+        // ---------------------------------------------------------
+        // Receive transition.
+        //
+        // Consume the original transaction only after collecting
+        // the exile inputs. The received event is authoritative.
+        // ---------------------------------------------------------
 
-        let submission_index =
-            usize::try_from(submission_ordinal).map_err(|error| {
-                SettlementError::Backend(format!(
-                    "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
-                    substrate,
-                    self.activation,
-                    self.network,
-                    error,
-                ))
-            })?;
+        let receive =
+            transaction.receive(substrate, Flow::Receive);
 
-        // Collect inputs while the exile manifold is still available.
-        // The event is locally owned, so this does not overlap a borrow
-        // of self.miner. The collector is accessed through its own field.
-        let (bitcoin_inputs, retained_mass, depth) =
-            self.utxo.collect(&observed, &event.heritage.state)?;
-            
-        let receive = constant.receive(substrate. flow);
-
-        // Move the authentic Heritage into the graph direction.
+        // Move the authentic received Heritage into global direction.
         let direction = Miner::direction(
-            receive.event.heritage,
+            receive.heritage,
             Scale::Global,
         );
 
+        // Commit the post-direction manifold.
         let qtm = Qtm::commit(
             &direction.event.heritage.state,
             direction.event.net_work(),
@@ -192,6 +225,8 @@ impl BitcoinObservationPipeline {
             structural_value: direction.event.structural_value(),
         };
 
+        // Construct the settlement event using the received
+        // Heritage and the Bitcoin collection depth.
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
@@ -206,6 +241,10 @@ impl BitcoinObservationPipeline {
         .map_err(|error| {
             SettlementError::Backend(error.to_string())
         })?;
+
+        // ---------------------------------------------------------
+        // Settlement materialization and persistence.
+        // ---------------------------------------------------------
 
         let Some((finalized, payload, retained_mass)) =
             self.advance_materialize(
@@ -233,7 +272,14 @@ impl BitcoinObservationPipeline {
         &mut self,
         observed: &ObservedBitcoinTransaction,
         manifold: &QuantPerm,
-    ) -> Result<(Vec<BitcoinInput>, u128, qtm_graph::graph::frame::Depth), SettlementError> {
+    ) -> Result<
+        (
+            Vec<BitcoinInput>,
+            u128,
+            qtm_graph::graph::frame::Depth,
+        ),
+        SettlementError,
+    > {
         self.utxo.collect(observed, manifold)
     }
 
@@ -254,6 +300,7 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
+        // Materialize the Bitcoin transaction and payload.
         let (finalized, payload) =
             SettlementEngine::new(substrate).process(
                 event_receipt,
@@ -262,11 +309,15 @@ impl BitcoinObservationPipeline {
                 submission,
             )?;
 
-        let receipt = finalized.receipt.as_ref().ok_or_else(|| {
-            SettlementError::Backend(
-                "finalized settlement has no event receipt".into(),
-            )
-        })?;
+        // The finalized receipt is authoritative for persistence.
+        let receipt = finalized
+            .receipt
+            .as_ref()
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "finalized settlement has no event receipt".into(),
+                )
+            })?;
 
         qp_hd::commands::persist_network_event(
             substrate,
