@@ -646,7 +646,7 @@ pub async fn refresh(
     // BitcoinPsbt::from_settlement.
     // -----------------------------------------------------------------
 
-    let mut psbt = finalized.transaction;
+    let mut psbt = BitcoinPsbt::fromsettlenent(finalized, submission);
 
     // Persist the unsigned PSBT.
     let psbt_bytes = psbt.psbt.serialize();
@@ -710,12 +710,7 @@ pub async fn refresh(
     let signing_coordinate = settlementreceipt.event.qtm.coordinate;
 
     let expected_script =
-        crate::bit_block::derive_script_pubkey(signing_coordinate)
-            .map_err(|e| {
-                fail(format!(
-                    "settlement signing script derivation failed: {e}"
-                ))
-            })?;
+        processed_finalized.transaction.outpu.script_pubkey;
 
     if settlementreceipt.script_pubkey != expected_script {
         return Err(fail(
