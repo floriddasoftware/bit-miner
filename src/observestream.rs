@@ -646,53 +646,193 @@ pub async fn refresh(
     // BitcoinPsbt::from_settlement.
     // -----------------------------------------------------------------
 
-    let mut psbt = BitcoinPsbt::fromsettlenent(finalized, submission);
+    let mut observedtransaction =
+    ObservedBitcoinTransaction::from_transaction(
+        &tx,
+        observed.source.clone(),
+    );
 
-    // Persist the unsigned PSBT.
-    let psbt_bytes = psbt.psbt.serialize();
+let unsigned_tx = &observedtransaction.transaction;
+let unsigned_tx_bytes = unsigned_tx.serialize();
+let unsigned_txid = unsigned_tx.compute_txid();
 
-    persist_psbt(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &psbt_bytes,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "Bitcoin PSBT persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
+println!(
+    "\n========== BITCOIN PSBT OBSERVATION =========="
+);
 
+println!(
+    "bitcoin_psbt=observed submission={submission} txid={unsigned_txid} version={} lock_time={} inputs={} outputs={} bytes={}",
+    unsigned_tx.version,
+    unsigned_tx.lock_time,
+    unsigned_tx.input.len(),
+    unsigned_tx.output.len(),
+    unsigned_tx_bytes.len(),
+);
+
+// Instrument unsigned transaction inputs.
+for (index, input) in unsigned_tx.input.iter().enumerate() {
     println!(
-        "bitcoin_psbt=persisted submission={submission} bytes={}",
-        psbt_bytes.len(),
+        "[psbt-input] index={index} outpoint={} sequence={} script_sig_bytes={} witness_items={} witness_bytes={}",
+        input.previous_output,
+        input.sequence.to_consensus_u32(),
+        input.script_sig.len(),
+        input.witness.len(),
+        input.witness.iter().map(|item| item.len()).sum::<usize>(),
     );
 
     println!(
-        "bitcoin_psbt=prepared submission={submission} unsigned_txid={}",
-        psbt.unsigned_txid(),
+        "[psbt-input-script-sig] index={index} hex={}",
+        hex::encode(input.script_sig.as_bytes()),
     );
 
-    // -----------------------------------------------------------------
-    // Re-observation.
-    //
-    // The PSBT now supplies the transaction being observed.
-    // This is a new transaction observation, distinct from the
-    // original observation that produced the settlement.
-    // -----------------------------------------------------------------
-
-    let psbt_observation =
-        ObservedBitcoinTransaction::from_transaction(
-            psbt.psbt.unsigned_tx.clone(),
-            observed.source,
+    if input.witness.is_empty() {
+        println!(
+            "[psbt-input-witness] index={index} empty=true",
         );
+    }
 
-    let Some((processed_finalized, _, _, _, _)) =
-        pipeline.process(substrate, psbt_observation)?
-    else {
-        return Ok(None);
-    };
+    for (witness_index, item) in input.witness.iter().enumerate() {
+        println!(
+            "[psbt-input-witness-item] input={index} item={witness_index} bytes={} hex={}",
+            item.len(),
+            hex::encode(item),
+        );
+    }
+}
+
+// Instrument unsigned transaction outputs.
+for (index, output) in unsigned_tx.output.iter().enumerate() {
+    println!(
+        "[psbt-output] index={index} value_sat={} script_bytes={} script_hex={}",
+        output.value.to_sat(),
+        output.script_pubkey.len(),
+        hex::encode(output.script_pubkey.as_bytes()),
+    );
+}
+
+println!(
+    "[psbt-transaction-hex] submission={submission} hex={}",
+    hex::encode(&unsigned_tx_bytes),
+);
+
+// Persist the unsigned transaction/PSBT observation bytes.
+persist_psbt(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &unsigned_tx_bytes,
+)
+.map_err(|e| {
+    fail(format!(
+        "Bitcoin PSBT persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+    ))
+})?;
+
+println!(
+    "bitcoin_psbt=persisted submission={submission} txid={unsigned_txid} bytes={}",
+    unsigned_tx_bytes.len(),
+);
+
+println!(
+    "bitcoin_psbt=prepared submission={submission} unsigned_txid={unsigned_txid}",
+);
+
+println!(
+    "========== BITCOIN PSBT RE-OBSERVATION =========="
+);
+
+let Some((processed_finalized, mut payload, _, _, _)) =
+    pipeline.process(substrate, observedtransaction)?
+else {
+    println!(
+        "bitcoin_psbt=reobservation_skipped submission={submission}",
+    );
+
+    return Ok(None);
+};
+
+let spendtxpayload = payload; 
+
+let collectorutxo = payload.input.previous_output.script_pubkey;
+
+let spendtx = &processed_finalized.transaction;
+
+
+let spend_txid = spendtx.compute_txid();
+
+println!(
+    "[spend-transaction] submission={submission} txid={spend_txid} version={} lock_time={} inputs={} outputs={}",
+    spendtx.version,
+    spendtx.lock_time,
+    spendtx.input.len(),
+    spendtx.output.len(),
+);
+
+// Instrument resulting spend transaction inputs.
+for (index, input) in spendtx.input.iter().enumerate() {
+    println!(
+        "[spend-input] index={index} outpoint={} sequence={} script_sig_bytes={} witness_items={} witness_bytes={}",
+        input.previous_output,
+        input.sequence.to_consensus_u32(),
+        input.script_sig.len(),
+        input.witness.len(),
+        input.witness.iter().map(|item| item.len()).sum::<usize>(),
+    );
+
+    println!(
+        "[spend-input-script-sig] index={index} hex={}",
+        hex::encode(input.script_sig.as_bytes()),
+    );
+
+    if input.witness.is_empty() {
+        println!(
+            "[spend-input-witness] index={index} empty=true",
+        );
+    }
+
+    for (witness_index, item) in input.witness.iter().enumerate() {
+        println!(
+            "[spend-input-witness-item] input={index} item={witness_index} bytes={} hex={}",
+            item.len(),
+            hex::encode(item),
+        );
+    }
+}
+
+// Instrument resulting spend transaction outputs.
+for (index, output) in spendtx.output.iter().enumerate() {
+    println!(
+        "[spend-output] index={index} value_sat={} script_bytes={} script_hex={}",
+        output.value.to_sat(),
+        output.script_pubkey.len(),
+        hex::encode(output.script_pubkey.as_bytes()),
+    );
+}
+
+// Validate materialized inputs against the resulting spend transaction.
+if payload.inputs.len() != spendtx.input.len()
+    || payload
+        .inputs
+        .iter()
+        .zip(&spendtx.input)
+        .any(|(payload_input, tx_input)| {
+            payload_input.previous_output != tx_input.previous_output
+        })
+{
+    return Err(fail(
+        "materialized inputs do not match finalized transaction",
+    ));
+}
+
+println!(
+    "[spend-validation] submission={submission} result=passed inputs={} txid={spend_txid}",
+    payload.inputs.len(),
+);
+
+println!(
+    "========== END BITCOIN PSBT OBSERVATION ==========\n"
+);
 
     // -----------------------------------------------------------------
     // Signing.
