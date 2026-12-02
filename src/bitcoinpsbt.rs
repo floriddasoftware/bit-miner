@@ -37,14 +37,14 @@ pub struct ResolvedPrevout {
 /// Loads the persisted WirePackets for the given submission directory,
 /// indexes them by outpoint, and resolves each transaction input's
 /// `previous_output` against that index.
-struct InternalPrevoutResolver {
+struct PrevoutResolver {
     /// submission ordinal that owns the persisted packet file
     submission: u64,
     /// parent packets indexed by the outpoint they describe
     parents: HashMap<OutPoint, WirePacket>,
 }
 
-impl InternalPrevoutResolver {
+impl PrevoutResolver {
     /// Construct the resolver by loading and decoding the exact
     /// WirePackets that belong to `submission`.
     fn load(
@@ -210,7 +210,7 @@ impl BitcoinPsbt {
 
         // Internal resolver – loads & indexes the parent packets that
         // were persisted under this submission.
-        let resolver = InternalPrevoutResolver::load(
+        let resolver = PrevoutResolver::load(
             substrate,
             activation,
             network,
