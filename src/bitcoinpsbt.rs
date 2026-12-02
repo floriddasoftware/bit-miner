@@ -12,15 +12,14 @@ use bitcoin::{
     Txid,
 };
 
-use qp_hd::commands::{
-    load_wirepackets,
-};
+use qp_hd::commands::load_wirepackets;
 
 use crate::{
     broadcast::{
         FinalizedSettlement,
         WirePacket,
     },
+    observestream::decode_wirepackets,
 };
 
 pub type BitcoinPsbtResult<T> =
@@ -31,69 +30,6 @@ pub struct ResolvedPrevout {
     pub output: TxOut,
     pub submission: u64,
     pub commitment: [u8; 32],
-}
-
-/// Decode a length-prefixed WirePacket blob produced by
-/// `persist_wirepackets` / `load_wirepackets`.
-fn decode_wirepackets(
-    bytes: &[u8],
-) -> BitcoinPsbtResult<Vec<WirePacket>> {
-    let mut rest = bytes;
-    let mut packets = Vec::new();
-
-    while !rest.is_empty() {
-        let (head, tail) = rest.split_at_checked(4).ok_or_else(|| {
-            IoError::new(
-                ErrorKind::InvalidData,
-                "truncated wire-packet frame header",
-            )
-        })?;
-
-        let len = u32::from_be_bytes(
-            head.try_into().map_err(|_| {
-                IoError::new(
-                    ErrorKind::InvalidData,
-                    "invalid wire-packet frame header",
-                )
-            })?,
-        ) as usize;
-
-        if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE).contains(&len) {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                format!("invalid wire-packet frame length={len}"),
-            )
-            .into());
-        }
-
-        let (frame, tail) = tail.split_at_checked(len).ok_or_else(|| {
-            IoError::new(
-                ErrorKind::InvalidData,
-                "truncated wire-packet frame payload",
-            )
-        })?;
-
-        packets.push(
-            WirePacket::deserialize(frame).map_err(|e| {
-                IoError::new(
-                    ErrorKind::InvalidData,
-                    format!("wire-packet deserialization failed: {e}"),
-                )
-            })?,
-        );
-
-        rest = tail;
-    }
-
-    if packets.is_empty() {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            "persisted wire-packet file is empty",
-        )
-        .into());
-    }
-
-    Ok(packets)
 }
 
 /// Internal resolver. Never exposed to callers.
@@ -134,7 +70,13 @@ impl InternalPrevoutResolver {
             )
         })?;
 
-        let packets = decode_wirepackets(&raw)?;
+        // Re-use the canonical decoder already defined in observestream.
+        let packets = decode_wirepackets(&raw).map_err(|e| {
+            IoError::new(
+                ErrorKind::InvalidData,
+                format!("wire-packet decode failed: {e}"),
+            )
+        })?;
 
         let mut parents = HashMap::with_capacity(packets.len());
 
@@ -191,7 +133,7 @@ impl InternalPrevoutResolver {
             commitment: packet.commitment,
         };
 
-        // Validation gate (identical in spirit to the old resolve_packet).
+        // Validation gate.
         if resolved.outpoint != *outpoint {
             return Err(IoError::new(
                 ErrorKind::InvalidData,
@@ -240,36 +182,21 @@ pub struct BitcoinPsbt {
 impl BitcoinPsbt {
     /// Build a PSBT from a finalized settlement.
     ///
-    /// Public signature:
-    ///
-    /// ```text
-    /// from_settlement(
-    ///     finalized,
-    ///     substrate,
-    ///     activation,
-    ///     network,
-    ///     submission,
-    /// )
-    /// ```
-    ///
     /// Resolution flow (no external resolver):
     ///
-    /// 1. Extract the settlement commitment from the receipt
-    ///    (`finalized.receipt.event.qtm.commitment`).
+    /// 1. Demand a receipt so the settlement is fully formed.
     /// 2. Load the persisted WirePackets that belong to `submission`
     ///    from the canonical storage path.
-    /// 3. Decode the packets and index them by outpoint.
+    /// 3. Decode the packets (via the shared `decode_wirepackets`) and
+    ///    index them by outpoint.
     /// 4. For every input of `finalized.transaction`, resolve its
     ///    `previous_output` against the parent-packet index.
     /// 5. Reject missing, ambiguous or duplicate parent resolutions.
     /// 6. Create the unsigned PSBT from `finalized.transaction`.
     /// 7. Install each recovered parent `TxOut` as `witness_utxo`.
     ///
-    /// Important coordinate distinction:
-    /// - `input_index`   – ordinal of the input inside the current transaction
-    /// - `previous_output.vout` – output index inside the *parent* transaction
-    ///
     /// Matching is performed solely on `transaction_input.previous_output`.
+    /// `input_index` is never treated as a parent vout.
     #[inline]
     pub fn from_settlement(
         finalized: &FinalizedSettlement,
@@ -280,20 +207,6 @@ impl BitcoinPsbt {
     ) -> BitcoinPsbtResult<Self> {
         let transaction = &finalized.transaction;
 
-        // Commitment is required for later provenance checks; we still
-        // demand that a receipt exists so the settlement is fully formed.
-        let _settlement_commitment = finalized
-            .receipt
-            .as_ref()
-            .ok_or_else(|| {
-                IoError::new(
-                    ErrorKind::InvalidData,
-                    "finalized settlement has no receipt",
-                )
-            })?
-            .event
-            .qtm
-            .commitment;
 
         // Internal resolver – loads & indexes the parent packets that
         // were persisted under this submission.
