@@ -47,7 +47,7 @@ struct PrevoutResolver {
 impl PrevoutResolver {
     /// Construct the resolver by loading and decoding the exact
     /// WirePackets that belong to `submission`.
-    fn load(
+    pub fn load(
         substrate: &str,
         activation: u64,
         network: &str,
@@ -109,7 +109,7 @@ impl PrevoutResolver {
     /// The match is performed exclusively on
     /// `transaction_input.previous_output`. The recovered packet
     /// supplies value, script_pubkey and commitment.
-    fn resolve(
+    pub fn resolve(
         &self,
         outpoint: &OutPoint,
     ) -> BitcoinPsbtResult<ResolvedPrevout> {
