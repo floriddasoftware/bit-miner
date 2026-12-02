@@ -57,23 +57,26 @@ impl From<io::Error> for SettlementError {
 pub struct SettlementEngine;
 
 impl SettlementEngine {
-    #[inline(always)]
-    fn settle(
-        receipt: EventReceipt,
-    ) -> Result<SettlementReceipt, SettlementError> {
-        let EventReceipt { event, locked, .. } = receipt;
+    
+#[inline(always)]
+fn settle(
+    receipt: EventReceipt,
+    script_sig: bitcoin::ScriptBuf,
+) -> Result<SettlementReceipt, SettlementError> {
+    let EventReceipt {
+        event,
+        locked,
+        ..
+    } = receipt;
 
-        let script_pubkey =
-            crate::bit_block::derive_script_pubkey(event.qtm.coordinate)
-                .map_err(|error| SettlementError::Backend(error.to_string()))?;
+    Ok(SettlementReceipt::new(
+        Self::balance(event),
+        SettlementState::Success,
+        locked,
+        script_sig,
+    ))
+}
 
-        Ok(SettlementReceipt::new(
-            Self::balance(event),
-            SettlementState::Success,
-            locked,
-            script_pubkey,
-        ))
-    }
 
     #[inline(always)]
     pub fn balance(event: QP44Event) -> PQ44Event {
@@ -91,13 +94,13 @@ impl SettlementEngine {
         )
     }
 
-    #[inline(always)]
-    pub fn evict(
-        &self,
-        receipt: EventReceipt,
-    ) -> Result<SettlementReceipt, SettlementError> {
-        Self::settle(receipt)
-    }
+#[inline(always)]
+pub fn evict(
+    &self,
+    receipt: EventReceipt,
+) -> Result<SettlementReceipt, SettlementError> {
+    Self::settle(receipt, bitcoin::ScriptBuf::new())
+}
 
     #[inline(always)]
     pub fn new(_substrate: impl Into<String>) -> Self {
@@ -130,6 +133,7 @@ impl SettlementEngine {
     }
 
 
+
 #[inline(always)]
 pub fn process(
     &self,
@@ -142,7 +146,7 @@ pub fn process(
         event,
         state,
         locked,
-        ..
+        script_pubkey,
     } = receipt;
 
     let QP44Event {
@@ -151,7 +155,11 @@ pub fn process(
         depth,
     } = event;
 
-    let direction = Direction::from_heritage(heritage, Scale::Global);
+    let direction = Direction::from_heritage(
+        heritage,
+        Scale::Global,
+    );
+
     let manifold = &direction.heritage().state;
 
     // Materialize before settlement.
@@ -163,18 +171,18 @@ pub fn process(
         submission,
     )?;
 
-    // Obtain script_sig from the materialized transaction.
+    // The materialized transaction must contain an input.
     let script_sig = transaction
         .input
         .first()
         .map(|input| input.script_sig.clone())
         .ok_or_else(|| {
-            SettlementError::Materialization(
+            SettlementError::Backend(
                 "Materialized transaction has no inputs".into(),
             )
         })?;
 
-    // Reconstruct the event receipt with the derived heritage.
+    // Preserve the original EventReceipt locking script.
     let receipt = EventReceipt {
         event: QP44Event {
             heritage: direction.into_heritage(),
@@ -183,29 +191,18 @@ pub fn process(
         },
         state,
         locked,
-        script_pubkey: ScriptBuf::new(),
+        script_pubkey,
     };
 
-    // Settle only after successful materialization.
-    let SettlementReceipt {
-        event,
-        state,
-        locked,
-        ..
-    } = Self::settle(receipt)?;
-
-    let receipt = SettlementReceipt::new(
-        event,
-        state,
-        locked,
-        script_sig,
-    );
+    // Settlement occurs only after successful materialization.
+    let receipt = Self::settle(receipt, script_sig)?;
 
     Ok((
         FinalizedSettlement::new(Some(receipt), transaction),
         payload,
     ))
 }
+
 
     #[inline(always)]
     pub fn coinbase(
