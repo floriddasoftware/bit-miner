@@ -130,57 +130,72 @@ impl SettlementEngine {
     }
 
     #[inline(always)]
-    pub fn process(
-        &self,
-        receipt: EventReceipt,
-        bitcoin_inputs: Vec<BitcoinInput>,
-        observed: ObservedBitcoinTransaction,
-        submission: usize,
-    ) -> Result<(FinalizedSettlement, BitcoinPayload), SettlementError> {
-        let receipt = Self::settle(receipt)?;
+pub fn process(
+    &self,
+    receipt: EventReceipt,
+    bitcoin_inputs: Vec<BitcoinInput>,
+    observed: ObservedBitcoinTransaction,
+    submission: usize,
+) -> Result<(FinalizedSettlement, BitcoinPayload), SettlementError> {
+    // Preserve the original EventReceipt fields.
+    let EventReceipt {
+        event,
+        state,
+        locked,
+        script_pubkey,
+    } = receipt;
 
-        let SettlementReceipt {
-            event,
-            state,
-            locked,
-            script_pubkey,
-        } = receipt;
+    let QP44Event {
+        heritage,
+        qtm,
+        depth,
+    } = event;
 
-        let PQ44Event {
-            heritage,
-            qtm,
-            depth,
-        } = event;
+    // Derive the materialization direction from the event heritage.
+    let direction = Direction::from_heritage(heritage, Scale::Global);
+    let manifold = &direction.heritage().state;
 
-        let direction = Direction::from_heritage(heritage, Scale::Global);
-        let manifold = &direction.heritage().state;
+    // Materialize first. No settlement occurs before this succeeds.
+    let (transaction, payload) = Self::materialize(
+        manifold,
+        bitcoin_inputs,
+        observed,
+        &direction,
+        submission,
+    )?;
 
-        let (transaction, payload) = Self::materialize(
-            manifold,
-            bitcoin_inputs,
-            observed,
-            &direction,
-            submission,
-        )?;
-
-        let event = PQ44Event {
+    // Reconstruct the EventReceipt using the derived heritage.
+    let receipt = EventReceipt {
+        event: QP44Event {
             heritage: direction.into_heritage(),
             qtm,
             depth,
-        };
+        },
+        state,
+        locked,
+        script_pubkey,
+    };
 
-        let receipt = SettlementReceipt::new(
-            event,
-            state,
-            locked,
-            script_pubkey,
-        );
+    // Settlement happens only after transaction materialization.
+    let SettlementReceipt {
+        event,
+        state,
+        locked,
+        script_pubkey,
+    } = Self::settle(receipt)?;
 
-        Ok((
-            FinalizedSettlement::new(Some(receipt), transaction),
-            payload,
-        ))
-    }
+    let receipt = SettlementReceipt::new(
+        event,
+        state,
+        locked,
+        script_pubkey,
+    );
+
+    Ok((
+        FinalizedSettlement::new(Some(receipt), transaction),
+        payload,
+    ))
+}
 
     #[inline(always)]
     pub fn coinbase(
