@@ -129,7 +129,8 @@ impl SettlementEngine {
         );
     }
 
-    #[inline(always)]
+
+#[inline(always)]
 pub fn process(
     &self,
     receipt: EventReceipt,
@@ -137,12 +138,11 @@ pub fn process(
     observed: ObservedBitcoinTransaction,
     submission: usize,
 ) -> Result<(FinalizedSettlement, BitcoinPayload), SettlementError> {
-    // Preserve the original EventReceipt fields.
     let EventReceipt {
         event,
         state,
         locked,
-        script_pubkey,
+        ..
     } = receipt;
 
     let QP44Event {
@@ -151,11 +151,10 @@ pub fn process(
         depth,
     } = event;
 
-    // Derive the materialization direction from the event heritage.
     let direction = Direction::from_heritage(heritage, Scale::Global);
     let manifold = &direction.heritage().state;
 
-    // Materialize first. No settlement occurs before this succeeds.
+    // Materialize before settlement.
     let (transaction, payload) = Self::materialize(
         manifold,
         bitcoin_inputs,
@@ -164,7 +163,18 @@ pub fn process(
         submission,
     )?;
 
-    // Reconstruct the EventReceipt using the derived heritage.
+    // Obtain script_sig from the materialized transaction.
+    let script_sig = transaction
+        .input
+        .first()
+        .map(|input| input.script_sig.clone())
+        .ok_or_else(|| {
+            SettlementError::Materialization(
+                "Materialized transaction has no inputs".into(),
+            )
+        })?;
+
+    // Reconstruct the event receipt with the derived heritage.
     let receipt = EventReceipt {
         event: QP44Event {
             heritage: direction.into_heritage(),
@@ -173,22 +183,22 @@ pub fn process(
         },
         state,
         locked,
-        script_pubkey,
+        script_pubkey: ScriptBuf::new(),
     };
 
-    // Settlement happens only after transaction materialization.
+    // Settle only after successful materialization.
     let SettlementReceipt {
         event,
         state,
         locked,
-        script_pubkey,
+        ..
     } = Self::settle(receipt)?;
 
     let receipt = SettlementReceipt::new(
         event,
         state,
         locked,
-        script_pubkey,
+        script_sig,
     );
 
     Ok((
