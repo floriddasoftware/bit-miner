@@ -171,10 +171,12 @@ impl BitcoinObservationPipeline {
         // of self.miner. The collector is accessed through its own field.
         let (bitcoin_inputs, retained_mass, depth) =
             self.utxo.collect(&observed, &event.heritage.state)?;
+            
+        let receive = constant.receive(substrate. flow);
 
         // Move the authentic Heritage into the graph direction.
         let direction = Miner::direction(
-            event.heritage,
+            receive.event.heritage,
             Scale::Global,
         );
 
