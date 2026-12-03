@@ -182,7 +182,7 @@ impl MempoolSpaceStream {
                 self.source,
             );
 
-        Ok(refresh(pipeline, substrate, observed).await)
+        Ok(refresh(pipeline, substrate, observed, flow).await)
     }
 
     async fn fill(&mut self) -> ObservationResult<()> {
