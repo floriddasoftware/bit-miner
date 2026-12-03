@@ -330,4 +330,28 @@ impl BitcoinObservationPipeline {
             retained_mass,
         )))
     }
+    
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedFlow {
+    Receive,
+    Change(u128),
+}
+
+impl CapturedFlow {
+    #[inline]
+    pub fn capture(flow: Flow) -> Self {
+        match flow {
+            Flow::Receive => Self::Receive,
+            Flow::Change(delta) => Self::Change(delta),
+        }
+    }
+
+    #[inline]
+    pub fn into_flow(self) -> Flow {
+        match self {
+            Self::Receive => Flow::Receive,
+            Self::Change(delta) => Flow::Change(delta),
+        }
+    }
+}
 }
