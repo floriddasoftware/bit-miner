@@ -27,6 +27,7 @@ use qp_hd::{
 },
     pathsregistry::CoinType,
 };
+use qp_hd::qp44::Flow;
 
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -417,7 +418,8 @@ pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
-) -> PipelineOutcome {
+    flow: Flow,
+) -> PipelineOutcome{
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
 
@@ -453,8 +455,8 @@ pub async fn refresh(
     
 let source = observed.source;
 
-let Some((finalized, mut payload, retained_mass, commitment)) =
-    pipeline.process(substrate, observed)?
+let Some((finalized, payload, retained_mass, commitment)) =
+    pipeline.process(substrate, observed, flow)?
 else {
     return Ok(None);
 };
@@ -751,12 +753,8 @@ println!(
 // -----------------------------------------------------------------
 
 let Some((processed_finalized, spendtxpayload, _, _)) =
-    pipeline.process(substrate, observedtransaction)?
+    pipeline.process(substrate, observedtransaction, flow)?
 else {
-    println!(
-        "bitcoin_spend=reobservation_skipped submission={submission}",
-    );
-
     return Ok(None);
 };
 
