@@ -46,7 +46,10 @@ pub mod bitcoinutxocollector;
 pub mod settlement;
 
 // Primary exports.
-pub use bitcoin_observation_pipeline::BitcoinObservationPipeline;
+pub use bitcoin_observation_pipeline::{
+    BitcoinObservationPipeline,
+    CapturedFlow,
+};
 pub use render::RenderState;
 
 
