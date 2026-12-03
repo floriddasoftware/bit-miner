@@ -667,7 +667,7 @@ pub async fn refresh(
     );
 
     // -----------------------------------------------------------------
-    // Validate authoritative payload inputs.
+    // Validate and persist authoritative second-pass inputs.
     // -----------------------------------------------------------------
 
     if spendtxpayload.inputs.len() != spendtx.input.len() {
@@ -678,7 +678,7 @@ pub async fn refresh(
         )));
     }
 
-    for (index, (payload_input, tx_input)) in spendtxpayload
+    for (input_index, (payload_input, tx_input)) in spendtxpayload
         .inputs
         .iter()
         .zip(&spendtx.input)
@@ -686,28 +686,68 @@ pub async fn refresh(
     {
         if payload_input.previous_output != tx_input.previous_output {
             return Err(fail(format!(
-                "spend input outpoint mismatch: index={index}",
+                "spend input outpoint mismatch: index={input_index}",
             )));
         }
 
         if payload_input.script_sig != tx_input.script_sig {
             return Err(fail(format!(
-                "spend input scriptSig mismatch: index={index}",
+                "spend input scriptSig mismatch: index={input_index}",
             )));
         }
 
         if payload_input.witness != tx_input.witness {
             return Err(fail(format!(
-                "spend input witness mismatch: index={index}",
+                "spend input witness mismatch: index={input_index}",
             )));
         }
 
         if payload_input.sequence != tx_input.sequence {
             return Err(fail(format!(
-                "spend input sequence mismatch: index={index}",
+                "spend input sequence mismatch: index={input_index}",
             )));
         }
+
+        // Persist the authoritative second-pass input.
+        // This writes the same submission/input-index record, replacing
+        // the first-pass input record with the authoritative spend input.
+        let witness = payload_input
+            .witness
+            .iter()
+            .map(|item| item.to_vec())
+            .collect::<Vec<Vec<u8>>>();
+
+        persist_input(
+            substrate,
+            activation,
+            &network,
+            submission,
+            input_index,
+            &payload_input.previous_output.txid.to_string(),
+            payload_input.previous_output.vout,
+            payload_input.value,
+            payload_input.script_sig.as_bytes(),
+            &witness,
+            payload_input.sequence.to_consensus_u32(),
+        )
+        .map_err(|e| {
+            fail(format!(
+                "authoritative Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
+            ))
+        })?;
+
+        println!(
+            "[bitcoin-spend-input-persisted] submission={submission} input={input_index} outpoint={} value_sat={} witness_items={}",
+            payload_input.previous_output,
+            payload_input.value,
+            witness.len(),
+        );
     }
+
+    println!(
+        "bitcoin_spend_inputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} inputs={}",
+        spendtxpayload.inputs.len(),
+    );
 
     // -----------------------------------------------------------------
     // Validate authoritative payload outputs.
