@@ -16,16 +16,15 @@ use bitcoin::Txid;
 use futures_util::{SinkExt, StreamExt};
 use qp_hd::{
     commands::{
-        load_budget,
-        load_wirepackets,
-        persist_input,
-        persist_outputs,
-        persist_psbt,
-        persist_wirepackets,
-        substrate_root,
-        wirepackets_file_path,
-        wirepackets_path,
-    },
+    load_budget,
+    load_wirepackets,
+    persist_input,
+    persist_outputs,
+    persist_wirepackets,
+    substrate_root,
+    wirepackets_file_path,
+    wirepackets_path,
+},
     pathsregistry::CoinType,
 };
 
@@ -39,7 +38,6 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    bitcoinpsbt::BitcoinPsbt,
     broadcast::{FinalizedSettlement, WirePacket},
     observebitcointransaction::ObservedBitcoinTransaction,
     settlement::SettlementError,
@@ -50,7 +48,13 @@ pub type Blockchain = CoinType;
 pub type ObservationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type PipelineOutcome = Result<
-    Option<(FinalizedSettlement, BitcoinPsbt, u128, [u8; 32], u64)>,
+    Option<(
+        FinalizedSettlement,
+        ObservedBitcoinTransaction,
+        u128,
+        [u8; 32],
+        u64,
+    )>,
     SettlementError,
 >;
 
@@ -447,6 +451,8 @@ pub async fn refresh(
     }
 
     
+let source = observed.source;
+
 let Some((finalized, mut payload, retained_mass, commitment)) =
     pipeline.process(substrate, observed)?
 else {
@@ -700,83 +706,28 @@ println!(
         persisted_bytes.len(),
     );
 
-    // -----------------------------------------------------------------
-    // PSBT construction.
-    //
-    // Prevout resolution is performed inside
-    // BitcoinPsbt::from_settlement.
-    // -----------------------------------------------------------------
+     
+// -----------------------------------------------------------------
+// Observe and persist the unsigned transaction.
+// -----------------------------------------------------------------
 
-    let observedtransaction =
+let observedtransaction =
     ObservedBitcoinTransaction::from_observedtransaction(
         tx.clone(),
         observed.source,
     );
 
 let unsigned_tx = &observedtransaction.transaction;
-let unsigned_tx_bytes = unsigned_tx.serialize();
+let unsigned_tx_bytes = bitcoin::consensus::serialize(unsigned_tx);
 let unsigned_txid = unsigned_tx.compute_txid();
 
 println!(
-    "\n========== BITCOIN PSBT OBSERVATION =========="
-);
-
-println!(
-    "bitcoin_psbt=observed submission={submission} txid={unsigned_txid} version={} lock_time={} inputs={} outputs={} bytes={}",
-    unsigned_tx.version,
-    unsigned_tx.lock_time,
+    "bitcoin_psbt=observed submission={submission} txid={unsigned_txid} inputs={} outputs={} bytes={}",
     unsigned_tx.input.len(),
     unsigned_tx.output.len(),
     unsigned_tx_bytes.len(),
 );
 
-// Instrument unsigned transaction inputs.
-for (index, input) in unsigned_tx.input.iter().enumerate() {
-    println!(
-        "[psbt-input] index={index} outpoint={} sequence={} script_sig_bytes={} witness_items={} witness_bytes={}",
-        input.previous_output,
-        input.sequence.to_consensus_u32(),
-        input.script_sig.len(),
-        input.witness.len(),
-        input.witness.iter().map(|item| item.len()).sum::<usize>(),
-    );
-
-    println!(
-        "[psbt-input-script-sig] index={index} hex={}",
-        hex::encode(input.script_sig.as_bytes()),
-    );
-
-    if input.witness.is_empty() {
-        println!(
-            "[psbt-input-witness] index={index} empty=true",
-        );
-    }
-
-    for (witness_index, item) in input.witness.iter().enumerate() {
-        println!(
-            "[psbt-input-witness-item] input={index} item={witness_index} bytes={} hex={}",
-            item.len(),
-            hex::encode(item),
-        );
-    }
-}
-
-// Instrument unsigned transaction outputs.
-for (index, output) in unsigned_tx.output.iter().enumerate() {
-    println!(
-        "[psbt-output] index={index} value_sat={} script_bytes={} script_hex={}",
-        output.value.to_sat(),
-        output.script_pubkey.len(),
-        hex::encode(output.script_pubkey.as_bytes()),
-    );
-}
-
-println!(
-    "[psbt-transaction-hex] submission={submission} hex={}",
-    hex::encode(&unsigned_tx_bytes),
-);
-
-// Persist the unsigned transaction/PSBT observation bytes.
 persist_psbt(
     substrate,
     activation,
@@ -786,7 +737,7 @@ persist_psbt(
 )
 .map_err(|e| {
     fail(format!(
-        "Bitcoin PSBT persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+        "unsigned transaction persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
     ))
 })?;
 
@@ -795,87 +746,32 @@ println!(
     unsigned_tx_bytes.len(),
 );
 
-println!(
-    "bitcoin_psbt=prepared submission={submission} unsigned_txid={unsigned_txid}",
-);
+// -----------------------------------------------------------------
+// Re-observe and process the spend transition.
+// -----------------------------------------------------------------
 
-println!(
-    "========== BITCOIN PSBT RE-OBSERVATION =========="
-);
-
-let Some((processed_finalized, payload, _, _)) =
+let Some((processed_finalized, spendtxpayload, _, _)) =
     pipeline.process(substrate, observedtransaction)?
 else {
     println!(
-        "bitcoin_psbt=reobservation_skipped submission={submission}",
+        "bitcoin_spend=reobservation_skipped submission={submission}",
     );
 
     return Ok(None);
 };
 
-// The second pipeline process returns the authoritative
-// payload for this spend transition.
-let spendtxpayload = &payload;
-
 let spendtx = &processed_finalized.transaction;
 let spend_txid = spendtx.compute_txid();
 
 println!(
-    "\n========== BITCOIN SPEND TRANSITION =========="
-);
-
-println!(
-    "[spend-transaction] submission={submission} txid={spend_txid} version={} lock_time={} inputs={} outputs={}",
-    spendtx.version,
-    spendtx.lock_time,
+    "bitcoin_spend=processed submission={submission} txid={spend_txid} inputs={} outputs={}",
     spendtx.input.len(),
     spendtx.output.len(),
 );
 
-println!(
-    "[spend-payload] inputs={} outputs={}",
-    spendtxpayload.inputs.len(),
-    spendtxpayload.outputs.len(),
-);
-
-// ---------------------------------------------------------
-// Authoritative payload inputs.
-// ---------------------------------------------------------
-
-for (index, input) in spendtxpayload.inputs.iter().enumerate() {
-    println!(
-        "[spend-payload-input] index={index} outpoint={} value_sat={} sequence={} script_sig_bytes={} witness_items={} witness_bytes={}",
-        input.previous_output,
-        input.value,
-        input.sequence.to_consensus_u32(),
-        input.script_sig.len(),
-        input.witness.len(),
-        input.witness.iter().map(|item| item.len()).sum::<usize>(),
-    );
-
-    println!(
-        "[spend-payload-input-script] index={index} hex={}",
-        hex::encode(input.script_sig.as_bytes()),
-    );
-
-    for (witness_index, item) in input.witness.iter().enumerate() {
-        println!(
-            "[spend-payload-witness] input={index} item={witness_index} bytes={} hex={}",
-            item.len(),
-            hex::encode(item),
-        );
-    }
-
-    if input.witness.is_empty() {
-        println!(
-            "[spend-payload-witness] input={index} empty=true",
-        );
-    }
-}
-
-// ---------------------------------------------------------
-// Validate transaction inputs against the payload.
-// ---------------------------------------------------------
+// -----------------------------------------------------------------
+// Validate authoritative payload inputs.
+// -----------------------------------------------------------------
 
 if spendtxpayload.inputs.len() != spendtx.input.len() {
     return Err(fail(format!(
@@ -893,9 +789,7 @@ for (index, (payload_input, tx_input)) in spendtxpayload
 {
     if payload_input.previous_output != tx_input.previous_output {
         return Err(fail(format!(
-            "spend input outpoint mismatch: index={index} payload={} transaction={}",
-            payload_input.previous_output,
-            tx_input.previous_output,
+            "spend input outpoint mismatch: index={index}",
         )));
     }
 
@@ -907,9 +801,7 @@ for (index, (payload_input, tx_input)) in spendtxpayload
 
     if payload_input.witness != tx_input.witness {
         return Err(fail(format!(
-            "spend input witness mismatch: index={index} payload_items={} transaction_items={}",
-            payload_input.witness.len(),
-            tx_input.witness.len(),
+            "spend input witness mismatch: index={index}",
         )));
     }
 
@@ -918,45 +810,11 @@ for (index, (payload_input, tx_input)) in spendtxpayload
             "spend input sequence mismatch: index={index}",
         )));
     }
-
-    println!(
-        "[spend-input-validation] index={index} result=passed outpoint={} witness_items={}",
-        tx_input.previous_output,
-        tx_input.witness.len(),
-    );
 }
 
-// ---------------------------------------------------------
-// Authoritative payload outputs.
-// ---------------------------------------------------------
-
-for (index, output) in spendtxpayload.outputs.iter().enumerate() {
-    let script_hex = hex::encode(output.script_pubkey.as_bytes());
-
-    // Preserve the beginning and end of the script while
-    // keeping the middle out of the log.
-    let script_preview = if script_hex.len() > 16 {
-        format!(
-            "{}.....{}",
-            &script_hex[..8],
-            &script_hex[script_hex.len() - 8..],
-        )
-    } else {
-        script_hex
-    };
-
-    println!(
-        "[spend-payload-output] index={index} vout={} value_sat={} script_bytes={} script_pubkey={}",
-        output.vout,
-        output.value,
-        output.script_pubkey.len(),
-        script_preview,
-    );
-}
-
-// ---------------------------------------------------------
-// Validate transaction outputs against the payload.
-// ---------------------------------------------------------
+// -----------------------------------------------------------------
+// Validate authoritative payload outputs.
+// -----------------------------------------------------------------
 
 if spendtxpayload.outputs.len() != spendtx.output.len() {
     return Err(fail(format!(
@@ -981,7 +839,7 @@ for (index, (payload_output, tx_output)) in spendtxpayload
 
     if payload_output.value != tx_output.value.to_sat() {
         return Err(fail(format!(
-            "spend output value mismatch: index={index} payload={} transaction={}",
+            "spend output value mismatch: index={index}",
             payload_output.value,
             tx_output.value.to_sat(),
         )));
@@ -992,17 +850,11 @@ for (index, (payload_output, tx_output)) in spendtxpayload
             "spend output scriptPubKey mismatch: index={index}",
         )));
     }
-
-    println!(
-        "[spend-output-validation] index={index} result=passed value_sat={} script_bytes={}",
-        tx_output.value.to_sat(),
-        tx_output.script_pubkey.len(),
-    );
 }
 
-// ---------------------------------------------------------
-// Persist authoritative second-pass spend outputs.
-// ---------------------------------------------------------
+// -----------------------------------------------------------------
+// Persist outputs from the authoritative second-pass payload.
+// -----------------------------------------------------------------
 
 let spend_outputs = spendtxpayload
     .outputs
@@ -1030,20 +882,13 @@ persist_outputs(
 })?;
 
 println!(
-    "bitcoin_spend_outputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} outputs={}",
+    "bitcoin_spend_outputs=persisted submission={submission} txid={spend_txid} count={}",
     spend_outputs.len(),
 );
-
-println!(
-    "[spend-validation] submission={submission} result=passed txid={spend_txid} inputs={} outputs={}",
-    spendtxpayload.inputs.len(),
-    spendtxpayload.outputs.len(),
-);
-
-println!(
-    "========== END BITCOIN SPEND TRANSITION ==========\n"
-);
-
+    
+    
+    
+    
     // -----------------------------------------------------------------
     // Signing.
     //
