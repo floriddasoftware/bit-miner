@@ -21,6 +21,7 @@ use qp_hd::{
     persist_input,
     persist_outputs,
     persist_wirepackets,
+    persist_psbt,
     substrate_root,
     wirepackets_file_path,
     wirepackets_path,
