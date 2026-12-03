@@ -1,4 +1,3 @@
-
 // bit_minner — Bitcoin observation / settlement support for QTM.
 
 pub mod sharedtypes;
