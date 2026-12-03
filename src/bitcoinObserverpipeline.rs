@@ -94,21 +94,21 @@ impl BitcoinObservationPipeline {
     pub fn render_state_mut(&mut self) -> &mut RenderState {
         &mut self.chain
     }
-    
+
     #[inline]
     pub fn capture_flow(flow: Flow) -> CapturedFlow {
-    CapturedFlow::capture(flow)
+        CapturedFlow::capture(flow)
     }
 
     pub fn process(
-    &mut self,
-    substrate: &str,
-    observed: ObservedBitcoinTransaction,
-    flow: Flow,
- ) -> Result<
-    Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
-    SettlementError,
- >{
+        &mut self,
+        substrate: &str,
+        observed: ObservedBitcoinTransaction,
+        flow: Flow,
+    ) -> Result<
+        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
+        SettlementError,
+    > {
         if !self.chain.active {
             return Ok(None);
         }
@@ -137,7 +137,6 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        // Take ownership of the authentic transaction.
         let transaction = self
             .miner
             .transaction
@@ -150,9 +149,6 @@ impl BitcoinObservationPipeline {
 
         // ---------------------------------------------------------
         // Exile observation and Bitcoin input collection.
-        //
-        // Borrow the exile event while retaining ownership of the
-        // original transaction for its subsequent receive().
         // ---------------------------------------------------------
 
         let (
@@ -186,7 +182,6 @@ impl BitcoinObservationPipeline {
                         ))
                     })?;
 
-            // Collect Bitcoin inputs from the authentic exile manifold.
             let (bitcoin_inputs, retained_mass, depth) =
                 self.utxo.collect(
                     &observed,
@@ -203,19 +198,15 @@ impl BitcoinObservationPipeline {
 
         // ---------------------------------------------------------
         // Receive transition.
-        //
-        // Consume the original transaction only after collecting
-        // the exile inputs. The received event is authoritative.
         // ---------------------------------------------------------
 
         let receive = transaction.receive(substrate, flow);
-        // Move the authentic received Heritage into global direction.
+
         let direction = Miner::direction(
             receive.heritage,
             Scale::Global,
         );
 
-        // Commit the post-direction manifold.
         let qtm = Qtm::commit(
             &direction.event.heritage.state,
             direction.event.net_work(),
@@ -228,8 +219,6 @@ impl BitcoinObservationPipeline {
             structural_value: direction.event.structural_value(),
         };
 
-        // Construct the settlement event using the received
-        // Heritage and the Bitcoin collection depth.
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
@@ -303,7 +292,6 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
-        // Materialize the Bitcoin transaction and payload.
         let (finalized, payload) =
             SettlementEngine::new(substrate).process(
                 event_receipt,
@@ -335,7 +323,14 @@ impl BitcoinObservationPipeline {
             retained_mass,
         )))
     }
-    
+}
+
+// -------------------------------------------------------------
+// Captured flow
+//
+// Module-level type: intentionally outside the pipeline impl.
+// -------------------------------------------------------------
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapturedFlow {
     Receive,
@@ -358,5 +353,4 @@ impl CapturedFlow {
             Self::Change(delta) => Flow::Change(delta),
         }
     }
-}
 }
