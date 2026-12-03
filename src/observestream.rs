@@ -44,6 +44,7 @@ use crate::{
     observebitcointransaction::ObservedBitcoinTransaction,
     settlement::SettlementError,
     BitcoinObservationPipeline,
+    CapturedFlow,
 };
 
 pub type Blockchain = CoinType;
@@ -169,25 +170,31 @@ impl MempoolSpaceStream {
         }
     }
 
-        pub async fn stream(
-        &mut self,
-        substrate: &str,
-        pipeline: &mut BitcoinObservationPipeline,
-        flow: Flow,
-    ) -> ObservationResult<PipelineOutcome> {
-        let BitcoinObservation::Transaction(transaction) =
-            self.next_observation().await?;
+pub async fn stream(
+    &mut self,
+    substrate: &str,
+    pipeline: &mut BitcoinObservationPipeline,
+    flow: Flow,
+) -> ObservationResult<PipelineOutcome> {
+    let BitcoinObservation::Transaction(transaction) =
+        self.next_observation().await?;
 
-        let observed =
-            ObservedBitcoinTransaction::from_observedtransaction(
-                transaction,
-                self.source,
-            );
+    let observed =
+        ObservedBitcoinTransaction::from_observedtransaction(
+            transaction,
+            self.source,
+        );
 
-        let flow = BitcoinObservationPipeline::capture_flow(flow);
+    let captured_flow =
+        BitcoinObservationPipeline::capture_flow(flow);
 
-        Ok(refresh(pipeline, substrate, observed, flow).await)
-    }
+    Ok(refresh(
+        pipeline,
+        substrate,
+        observed,
+        captured_flow,
+    ).await)
+}
 
     async fn fill(&mut self) -> ObservationResult<()> {
         let message = self
@@ -423,15 +430,12 @@ fn next_persisted_submission(
 /// then re-observes it for the authoritative spend transition. The second-pass
 /// receipt supplies the authoritative QTM commitment. Its finalized outputs and
 /// WirePackets are persisted, reloaded, validated, and the QTM packets broadcast.
-pub async fn refresh<F>(
+pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
-    flow: F,
-) -> PipelineOutcome
-where
-    F: Fn() -> Flow + Copy,
-{
+    flow: CapturedFlow,
+) -> PipelineOutcome {
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
 
@@ -472,10 +476,10 @@ where
     // -----------------------------------------------------------------
 
     let Some((finalized, payload, _retained_mass, _first_commitment)) =
-        pipeline.process(substrate, observed, flow)?
-    else {
-        return Ok(None);
-    };
+    pipeline.process(substrate, observed, flow.into_flow())?
+else {
+    return Ok(None);
+};
 
     let tx = &finalized.transaction;
     let txid = tx.compute_txid();
@@ -628,10 +632,14 @@ where
         );
 
     let Some((processed_finalized, spendtxpayload, spend_retained_mass, _)) =
-        pipeline.process(substrate, observed_transaction, flow)?
-    else {
-        return Ok(None);
-    };
+    pipeline.process(
+        substrate,
+        observed_transaction,
+        flow.into_flow(),
+    )?
+else {
+    return Ok(None);
+};
 
     let spendtx = &processed_finalized.transaction;
     let spend_txid = spendtx.compute_txid();
