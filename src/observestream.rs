@@ -169,10 +169,11 @@ impl MempoolSpaceStream {
         }
     }
 
-    pub async fn stream(
+        pub async fn stream(
         &mut self,
         substrate: &str,
         pipeline: &mut BitcoinObservationPipeline,
+        flow: Flow,
     ) -> ObservationResult<PipelineOutcome> {
         let BitcoinObservation::Transaction(transaction) =
             self.next_observation().await?;
@@ -182,6 +183,8 @@ impl MempoolSpaceStream {
                 transaction,
                 self.source,
             );
+
+        let flow = BitcoinObservationPipeline::capture_flow(flow);
 
         Ok(refresh(pipeline, substrate, observed, flow).await)
     }
@@ -420,12 +423,15 @@ fn next_persisted_submission(
 /// then re-observes it for the authoritative spend transition. The second-pass
 /// receipt supplies the authoritative QTM commitment. Its finalized outputs and
 /// WirePackets are persisted, reloaded, validated, and the QTM packets broadcast.
-pub async fn refresh(
+pub async fn refresh<F>(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
-    flow: Flow,
-) -> PipelineOutcome {
+    flow: F,
+) -> PipelineOutcome
+where
+    F: Fn() -> Flow + Copy,
+{
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
 
