@@ -15,8 +15,6 @@ pub mod bitcoinpayload;
 #[path = "observestream.rs"]
 pub mod observestream;
 
-#[path = "bitcoinpsbt.rs"]
-pub mod bitcoinpsbt;
 
 #[path = "bitcoinoutputqpinput.rs"]
 pub mod bitcoinoutputqpinput;
@@ -52,12 +50,6 @@ pub mod settlement;
 pub use bitcoin_observation_pipeline::BitcoinObservationPipeline;
 pub use render::RenderState;
 
-pub use bitcoinpsbt::{
-    BitcoinPsbt,
-    BitcoinPsbtResult,
-    PrevoutResolver,
-    ResolvedPrevout,
-};
 
 pub use bitcoinpayload::{
     BitcoinMempool,
