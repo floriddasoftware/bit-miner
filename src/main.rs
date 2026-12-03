@@ -1,5 +1,9 @@
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind},
+};
 
-use std::error::Error;
+use qp_hd::qp44::Flow;
 
 use bit_miner::{
     observestream::{
@@ -10,6 +14,35 @@ use bit_miner::{
     RenderState,
 };
 
+fn parse_flow(value: &str) -> Result<Flow, IoError> {
+    let value = value.trim();
+
+    if value.eq_ignore_ascii_case("receive") {
+        return Ok(Flow::Receive);
+    }
+
+    if let Some(delta) = value
+        .strip_prefix("change:")
+        .or_else(|| value.strip_prefix("CHANGE:"))
+    {
+        let delta = delta.parse::<u128>().map_err(|error| {
+            IoError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid change delta: {error}"),
+            )
+        })?;
+
+        return Ok(Flow::Change(delta));
+    }
+
+    Err(IoError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "invalid flow '{value}'. Expected receive or change:<delta>"
+        ),
+    ))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider()
@@ -19,18 +52,24 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let activation = args
         .get(1)
-        .expect("missing activation")
-        .parse::<u64>()
-        .expect("invalid activation");
+        .ok_or("missing activation")?
+        .parse::<u64>()?;
 
     let substrate = args
         .get(2)
-        .expect("missing substrate")
+        .ok_or("missing substrate")?
         .clone();
 
     let network = args
         .get(3)
-        .expect("missing network")
+        .ok_or("missing network")?
+        .clone();
+
+    let flow_argument = args
+        .get(4)
+        .ok_or(
+            "missing flow: expected receive or change:<delta>"
+        )?
         .clone();
 
     let mut pipeline = BitcoinObservationPipeline::new(
@@ -58,12 +97,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         for window in &mut windows {
             let substrate = window.substrate.clone();
 
+            // Resolve the caller-supplied flow for this observation.
+            let flow = parse_flow(&flow_argument)?;
+
             match stream
-                .stream(&substrate, &mut pipeline)
+                .stream(
+                    &substrate,
+                    &mut pipeline,
+                    flow,
+                )
                 .await?
             {
                 Ok(Some(_)) => {}
+
                 Ok(None) => {}
+
                 Err(error) => {
                     eprintln!(
                         "Pipeline settlement failed for {}: {}",
