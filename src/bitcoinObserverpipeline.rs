@@ -94,6 +94,11 @@ impl BitcoinObservationPipeline {
     pub fn render_state_mut(&mut self) -> &mut RenderState {
         &mut self.chain
     }
+    
+    #[inline]
+    pub fn capture_flow(flow: Flow) -> CapturedFlow {
+    CapturedFlow::capture(flow)
+    }
 
     pub fn process(
     &mut self,
