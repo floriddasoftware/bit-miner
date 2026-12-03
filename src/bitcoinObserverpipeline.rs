@@ -97,13 +97,14 @@ impl BitcoinObservationPipeline {
     }
 
     pub fn process(
-        &mut self,
-        substrate: &str,
-        observed: ObservedBitcoinTransaction,
-    ) -> Result<
-        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
-        SettlementError,
-    > {
+    &mut self,
+    substrate: &str,
+    observed: ObservedBitcoinTransaction,
+    flow: Flow,
+ ) -> Result<
+    Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
+    SettlementError,
+ >{
         if !self.chain.active {
             return Ok(None);
         }
@@ -203,9 +204,7 @@ impl BitcoinObservationPipeline {
         // the exile inputs. The received event is authoritative.
         // ---------------------------------------------------------
 
-        let receive =
-            transaction.receive(substrate, Flow::Receive);
-
+        let receive = transaction.receive(substrate, flow);
         // Move the authentic received Heritage into global direction.
         let direction = Miner::direction(
             receive.heritage,
