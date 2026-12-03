@@ -25,6 +25,7 @@ use qp_hd::{
     substrate_root,
     wirepackets_file_path,
     wirepackets_path,
+    persist_transaction,
 },
     pathsregistry::CoinType,
 };
@@ -850,6 +851,32 @@ else {
         "bitcoin_spend_outputs=persisted submission={submission} txid={spend_txid} count={}",
         spend_outputs.len(),
     );
+    
+    
+    // -----------------------------------------------------------------
+    // Persist the authoritative second-pass Bitcoin transaction.
+    // -----------------------------------------------------------------
+
+    let spend_transaction_bytes =
+        bitcoin::consensus::serialize(spendtx);
+
+    persist_transaction(
+        substrate,
+        activation,
+        &network,
+        submission,
+        &spend_transaction_bytes,
+    )
+    .map_err(|e| {
+        fail(format!(
+            "authoritative Bitcoin transaction persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+        ))
+    })?;
+
+    println!(
+        "bitcoin_spend_transaction=persisted submission={submission} txid={spend_txid} bytes={}",
+        spend_transaction_bytes.len(),
+    );
 
     // -----------------------------------------------------------------
     // Generate WirePackets from the authoritative second-pass settlement.
@@ -970,14 +997,6 @@ else {
             source,
         );
         
-    let broadcast_txid = pipeline
-        .electrum
-        .submit(observed_spend.transaction)
-        .map_err(|e| {
-            fail(format!(
-                "Electrum broadcast submission failed: {e}"
-            ))
-        })?;
 
     Ok(Some((
         processed_finalized,
