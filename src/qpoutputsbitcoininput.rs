@@ -155,7 +155,7 @@ impl BitcoinInput {
     }
 
     #[inline(always)]
-    fn deep(
+   pub(crate) fn deep(
         &self,
         manifold: &QuantPerm,
         position: usize,
