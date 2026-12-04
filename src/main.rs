@@ -1,4 +1,3 @@
-
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
@@ -120,8 +119,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         error,
                     );
 
+                    // Explicitly coerce SettlementError into the
+                    // main() error type before returning.
+                    let error: Box<dyn Error + Send + Sync> =
+                        Box::new(error);
+
                     // Stop the entire BitMiner run.
-                    return Err(Box::new(error));
+                    return Err(error);
                 }
             }
         }
