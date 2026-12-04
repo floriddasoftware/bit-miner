@@ -1,3 +1,4 @@
+
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
@@ -118,6 +119,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         substrate,
                         error,
                     );
+
+                    // Stop the entire BitMiner run.
+                    return Err(Box::new(error));
                 }
             }
         }
