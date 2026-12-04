@@ -153,7 +153,7 @@ impl BitcoinPayload {
             .enumerate()
             .fold(0u128, |mass, (position, input)| {
                 mass.saturating_add(
-                    input.deep(manifold, "input", position).mass,
+                    input.deep(manifold, position).mass,
                 )
             });
 
