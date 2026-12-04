@@ -11,6 +11,7 @@ use quantom_value::QuantPerm;
 use crate::{
     bitcoinpayload::BitcoinPayload,
     bitcoinutxocollector::BitcoinUTXOCollector,
+    bit_block::derive_p2wpkh_witness,
     broadcast::{
         ElectrumBroadcastService,
         FinalizedSettlement,
@@ -279,8 +280,8 @@ impl BitcoinObservationPipeline {
     pub fn advance_materialize(
         &mut self,
         substrate: &str,
-        bitcoin_inputs: Vec<BitcoinInput>,
-        retained_mass: u128,
+        mut bitcoin_inputs: Vec<BitcoinInput>,
+        _retained_mass: u128,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
         submission: usize,
@@ -291,6 +292,40 @@ impl BitcoinObservationPipeline {
         if !self.chain.active {
             return Ok(None);
         }
+
+        // ---------------------------------------------------------
+        // Derive and install the received QTM witness.
+        // ---------------------------------------------------------
+
+        let coordinate = event_receipt.event.qtm.coordinate;
+
+        let witness = derive_p2wpkh_witness(coordinate)
+            .map_err(|error| {
+                SettlementError::Backend(format!(
+                    "failed to derive P2WPKH witness from QTM coordinate: {error}",
+                ))
+            })?;
+
+        for input in bitcoin_inputs.iter_mut() {
+            input.witness = witness.clone();
+        }
+
+        // Recalculate retained mass after witness installation.
+        // BitcoinInput::deep includes witness mass.
+        let manifold = &event_receipt.event.heritage.state;
+
+        let retained_mass = bitcoin_inputs
+            .iter()
+            .enumerate()
+            .fold(0u128, |mass, (position, input)| {
+                mass.saturating_add(
+                    input.deep(manifold, position).mass,
+                )
+            });
+
+        // ---------------------------------------------------------
+        // Materialize only after the witness is installed.
+        // ---------------------------------------------------------
 
         let (finalized, payload) =
             SettlementEngine::new(substrate).process(
