@@ -1,15 +1,8 @@
 use bitcoin::{
-    secp256k1::{
-        PublicKey as SecpPublicKey,
-        Secp256k1,
-        SecretKey,
-    },
     Amount,
-    PublicKey,
     ScriptBuf,
     TxIn,
     Txid,
-    Witness,
 };
 use qtm_graph::graph::frame::Direction;
 use quantom_value::QuantPerm;
@@ -165,37 +158,8 @@ impl ObservedBitcoinTransaction {
             .into());
         }
 
+        // The QTM coordinate is used only for output script assignment.
         let coordinate = Qtm::derive_coordinate(manifold);
-
-        // Derive the public key from the QTM coordinate.
-        let secret_key = SecretKey::from_slice(&coordinate)
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "QTM coordinate cannot derive a Bitcoin public key: {error}"
-                    ),
-                )
-            })?;
-
-        let secp = Secp256k1::new();
-
-        let secp_public_key =
-            SecpPublicKey::from_secret_key(&secp, &secret_key);
-
-        let public_key = PublicKey::new(secp_public_key);
-        let public_key_bytes = public_key.to_bytes();
-
-        // Capture the coordinate-derived public key in each input witness.
-        // Leave script_sig unchanged; P2WPKH requires it to remain empty.
-        let coordinate_witness =
-            Witness::from_slice(&[public_key_bytes.as_slice()]);
-
-        let mut inputs = inputs;
-
-        for input in inputs.iter_mut() {
-            input.witness = coordinate_witness.clone();
-        }
 
         // Assign outputs from the current inputs.
         let mut outputs = Vec::with_capacity(inputs.len());
@@ -258,7 +222,8 @@ impl ObservedBitcoinTransaction {
             outputs.push(output);
         }
 
-        // Materialize the payload after outputs and witnesses are assigned.
+        // Materialize the payload after outputs are assigned.
+        // Input script_sig and witness remain unchanged.
         let payload = BitcoinPayload::new(
             inputs,
             outputs,
@@ -280,7 +245,6 @@ impl ObservedBitcoinTransaction {
         })?;
 
         // Materialize the transaction from the payload inputs.
-        // script_sig is preserved; witness captures the updated payload witness.
         let transaction_inputs = payload.inputs
             .iter()
             .map(|input| TxIn {
