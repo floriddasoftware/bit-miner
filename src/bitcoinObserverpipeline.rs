@@ -1,3 +1,4 @@
+
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
@@ -101,11 +102,16 @@ impl BitcoinObservationPipeline {
         CapturedFlow::capture(flow)
     }
 
+    /// Processes an observed Bitcoin transaction through the miner.
+    ///
+    /// The caller-supplied CapturedFlow is preserved and applied to
+    /// the receive transition. The pipeline does not impose Receive
+    /// or Change independently of the caller.
     pub fn process(
         &mut self,
         substrate: &str,
         observed: ObservedBitcoinTransaction,
-        flow: Flow,
+        flow: CapturedFlow,
     ) -> Result<
         Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
         SettlementError,
@@ -201,7 +207,11 @@ impl BitcoinObservationPipeline {
         // Receive transition.
         // ---------------------------------------------------------
 
-        let receive = transaction.receive(substrate, flow);
+        // Apply the exact flow supplied by the caller.
+        let receive = transaction.receive(
+            substrate,
+            flow.into_flow(),
+        );
 
         let direction = Miner::direction(
             receive.heritage,
