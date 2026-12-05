@@ -197,8 +197,16 @@ pub fn process(
     // Settlement occurs only after successful materialization.
     let receipt = Self::settle(receipt, script_sig)?;
 
+    let finalized = FinalizedSettlement::new(
+        Some(receipt),
+        transaction,
+        Some(observed.source),
+        Some(payload.clone()),
+        Some(submission),
+    );
+
     Ok((
-        FinalizedSettlement::new(Some(receipt), transaction),
+        finalized,
         payload,
     ))
 }
