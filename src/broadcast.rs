@@ -26,7 +26,12 @@ use mio::{
     Token,
 };
 
-use crate::bitcoinreceipt::SettlementReceipt;
+use crate::{
+    bitcoinpayload::BitcoinPayload,
+    observestream::BitcoinObservationSource,
+    bitcoinreceipt::SettlementReceipt,
+};
+
 
 // -----------------------------------------------------------------------------
 // Canonical finalized settlement
@@ -35,17 +40,27 @@ use crate::bitcoinreceipt::SettlementReceipt;
 pub struct FinalizedSettlement {
     pub receipt: Option<SettlementReceipt>,
     pub transaction: bitcoin::Transaction,
+    pub source: Option<BitcoinObservationSource>,
+    pub payload: Option<BitcoinPayload>,
+    pub submission: Option<usize>,
 }
 
+
 impl FinalizedSettlement {
-    #[inline(always)]
+        #[inline(always)]
     pub fn new(
         receipt: Option<SettlementReceipt>,
         transaction: bitcoin::Transaction,
+        source: Option<BitcoinObservationSource>,
+        payload: Option<BitcoinPayload>,
+        submission: Option<usize>,
     ) -> Self {
         Self {
             receipt,
             transaction,
+            source,
+            payload,
+            submission,
         }
     }
 
