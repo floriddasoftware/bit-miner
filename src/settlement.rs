@@ -161,6 +161,8 @@ pub fn process(
     );
 
     let manifold = &direction.heritage().state;
+    
+    let source = observed.source;
 
     // Materialize before settlement.
     let (transaction, payload) = Self::materialize(
@@ -200,7 +202,7 @@ pub fn process(
     let finalized = FinalizedSettlement::new(
         Some(receipt),
         transaction,
-        Some(observed.source),
+        Some(source),
         Some(payload.clone()),
         Some(submission),
     );
@@ -217,7 +219,13 @@ pub fn process(
         &self,
         transaction: Transaction,
     ) -> FinalizedSettlement {
-        FinalizedSettlement::new(None, transaction)
+        FinalizedSettlement::new(
+            None,
+            transaction,
+            None,
+            None,
+            None,
+        )
     }
 
     #[inline(always)]
