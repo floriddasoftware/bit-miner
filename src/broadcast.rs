@@ -1,4 +1,3 @@
-
 use std::{
     env,
     fmt,
@@ -299,9 +298,12 @@ impl TcpReceiver {
             .ok()
     }
 
-    pub fn spawn(bind: SocketAddr) {
+    pub fn spawn(
+        bind: SocketAddr,
+        sender: tokio::sync::mpsc::UnboundedSender<WirePacket>,
+    ) {
         thread::spawn(move || {
-            if let Err(error) = Self::run(bind) {
+            if let Err(error) = Self::run(bind, sender) {
                 eprintln!(
                     "tcp_receiver stopped addr={} error={}",
                     bind,
@@ -311,7 +313,10 @@ impl TcpReceiver {
         });
     }
 
-    fn run(bind: SocketAddr) -> Result<(), Error> {
+    fn run(
+        bind: SocketAddr,
+        sender: tokio::sync::mpsc::UnboundedSender<WirePacket>,
+    ) -> Result<(), Error> {
         const LISTENER: Token = Token(0);
 
         let mut poll = Poll::new()?;
@@ -342,22 +347,15 @@ impl TcpReceiver {
                                 peer,
                             );
 
-                            if let Err(error) =
-                                poll.registry().deregister(&mut stream)
-                            {
-                                eprintln!(
-                                    "tcp_portal=deregister_failed \
-                                     peer={} error={}",
-                                    peer,
-                                    error,
-                                );
-                                continue;
-                            }
+                            poll.registry().deregister(&mut stream)?;
 
                             let stream: TcpStream = stream.into();
+                            let sender = sender.clone();
 
                             thread::spawn(move || {
-                                if let Err(error) = Self::receive(stream) {
+                                if let Err(error) =
+                                    Self::receive(stream, sender)
+                                {
                                     eprintln!(
                                         "tcp_receive peer={} error={}",
                                         peer,
@@ -386,7 +384,10 @@ impl TcpReceiver {
         }
     }
 
-    fn receive(mut stream: TcpStream) -> Result<(), Error> {
+    fn receive(
+        mut stream: TcpStream,
+        sender: tokio::sync::mpsc::UnboundedSender<WirePacket>,
+    ) -> Result<(), Error> {
         let peer = stream.peer_addr().ok();
 
         stream.set_nodelay(true)?;
@@ -409,14 +410,18 @@ impl TcpReceiver {
                 Err(error) => return Err(error),
             }
 
-            let frame_len = u32::from_be_bytes(length) as usize;
+            let frame_len =
+                u32::from_be_bytes(length) as usize;
 
             if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE)
                 .contains(&frame_len)
             {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
-                    format!("invalid frame length={}", frame_len),
+                    format!(
+                        "invalid frame length={}",
+                        frame_len,
+                    ),
                 ));
             }
 
@@ -431,16 +436,21 @@ impl TcpReceiver {
                  txid={} \
                  vout={} \
                  value={} \
-                 script={} \
                  commitment_id={}",
                 peer.map(|addr| addr.to_string())
                     .unwrap_or_else(|| "<unknown>".into()),
                 packet.txid(),
                 packet.vout(),
                 packet.value,
-                short_hex(packet.script_pubkey.as_bytes()),
                 packet.commitment_id(),
             );
+
+            sender.send(packet).map_err(|_| {
+                Error::new(
+                    ErrorKind::BrokenPipe,
+                    "Bitcoin observation ingress disconnected",
+                )
+            })?;
         }
     }
 }
@@ -628,14 +638,14 @@ impl BroadcastDriver for TcpGossipDriver {
 
 pub struct Broadcaster {
     queue: SyncSender<WirePacket>,
+    inbound_sender:
+        tokio::sync::mpsc::UnboundedSender<WirePacket>,
+    inbound_receiver:
+        Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>>,
 }
 
 impl Broadcaster {
     pub fn init() -> Self {
-        if let Some(bind) = TcpReceiver::from_env() {
-            TcpReceiver::spawn(bind);
-        }
-
         let mut drivers: Vec<Arc<dyn BroadcastDriver>> = vec![
             Arc::new(ConsoleBroadcastDriver),
         ];
@@ -648,7 +658,16 @@ impl Broadcaster {
             drivers.push(Arc::new(driver));
         }
 
-        Self::new(drivers, 4096)
+        let mut broadcaster = Self::new(drivers, 4096);
+
+        if let Some(bind) = TcpReceiver::from_env() {
+            TcpReceiver::spawn(
+                bind,
+                broadcaster.inbound_sender.clone(),
+            );
+        }
+
+        broadcaster
     }
 
     pub fn new(
@@ -657,6 +676,9 @@ impl Broadcaster {
     ) -> Self {
         let (tx, rx): (SyncSender<WirePacket>, Receiver<WirePacket>) =
             sync_channel(queue_depth.max(1));
+
+        let (inbound_sender, inbound_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<WirePacket>();
 
         thread::spawn(move || {
             println!(
@@ -673,11 +695,25 @@ impl Broadcaster {
             println!("qtm_broadcaster=stopped");
         });
 
-        Self { queue: tx }
+        Self {
+            queue: tx,
+            inbound_sender,
+            inbound_receiver: Some(inbound_receiver),
+        }
+    }
+
+    /// Transfers ownership of the inbound TCP packet receiver
+    /// to the application observation task.
+    ///
+    /// This receiver can only be taken once.
+    pub fn take_inbound(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>> {
+        self.inbound_receiver.take()
     }
 
     /// Blocking send applies backpressure instead of silently dropping a
-    /// packet when the queue is full.
+    /// packet when the outbound queue is full.
     #[inline(always)]
     pub fn publish(&self, packet: WirePacket) -> WirePacket {
         self.queue
