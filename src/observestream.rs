@@ -475,7 +475,7 @@ pub async fn refresh(
     // -----------------------------------------------------------------
 
     let Some((finalized, payload, retained_mass, commitment)) =
-        pipeline.process(substrate, observed, flow.into_flow())?
+        pipeline.process(substrate, observed, flow)?
     else {
         return Ok(None);
     };
