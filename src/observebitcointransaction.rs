@@ -17,6 +17,7 @@ use crate::{
     },
     qpoutputsbitcoininput::BitcoinInput,
 };
+use crate::broadcast::FinalizedSettlement;
 
 type ObservationResult<T> =
     Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -72,58 +73,104 @@ impl ObservedBitcoinTransaction {
     }
 
     #[inline(always)]
-    pub fn from_settlementtransaction(
-        transaction: bitcoin::Transaction,
-        source: BitcoinObservationSource,
-        payload: &BitcoinPayload,
-        direction: &Direction,
-        submission: usize,
-    ) -> ObservationResult<Self> {
-        let txid = transaction.compute_txid();
-        let coinbase = Self::is_coinbase(&transaction);
-        let heritage = direction.heritage();
-        let transition_delta = heritage.transition.delta;
-
-        let weight = u64::try_from(
-            payload.replay_mass(&heritage.state),
-        )
-        .map_err(|error| {
+pub fn from_settlementtransaction(
+    transaction: bitcoin::Transaction,
+    finalizedsettlement: &FinalizedSettlement,
+) -> ObservationResult<Self> {
+    let receipt = finalizedsettlement
+        .receipt
+        .as_ref()
+        .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Payload replay mass exceeds supported range: {error}"
-                ),
+                "Finalized settlement has no event receipt",
             )
         })?;
 
-        let fee = u64::try_from(
-            payload.fee_mass(
-                &heritage.state,
-                transition_delta,
+    let source = finalizedsettlement
+        .source
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Finalized settlement has no observation source",
+            )
+        })?;
+
+    let payload = finalizedsettlement
+        .payload
+        .as_ref()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Finalized settlement has no Bitcoin payload",
+            )
+        })?;
+
+    let submission = finalizedsettlement
+        .submission
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Finalized settlement has no submission index",
+            )
+        })?;
+
+    if transaction.compute_txid()
+        != finalizedsettlement.transaction.compute_txid()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Transaction does not match finalized settlement",
+        )
+        .into());
+    }
+
+    let txid = transaction.compute_txid();
+    let coinbase = Self::is_coinbase(&transaction);
+
+    let heritage = &receipt.event.heritage;
+    let transition_delta = heritage.transition.delta;
+
+    let weight = u64::try_from(
+        payload.replay_mass(&heritage.state),
+    )
+    .map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Payload replay mass exceeds supported range: {error}"
             ),
         )
-        .map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Retained fee quantity exceeds supported range: {error}"
-                ),
-            )
-        })?;
+    })?;
 
-        Ok(Self {
-            observation: None,
-            source,
-            txid,
-            transaction,
-            coinbase,
-            fee: Some(fee),
-            weight: Some(weight),
-            depends: None,
-            template_index: Some(submission),
-            transition_delta: Some(transition_delta),
-        })
-    }
+    let fee = u64::try_from(
+        payload.fee_mass(
+            &heritage.state,
+            transition_delta,
+        ),
+    )
+    .map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Retained fee quantity exceeds supported range: {error}"
+            ),
+        )
+    })?;
+
+    Ok(Self {
+        observation: None,
+        source,
+        txid,
+        transaction,
+        coinbase,
+        fee: Some(fee),
+        weight: Some(weight),
+        depends: None,
+        template_index: Some(submission),
+        transition_delta: Some(transition_delta),
+    })
+}
 
     #[inline(always)]
     pub fn new_transaction(
