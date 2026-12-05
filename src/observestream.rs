@@ -418,19 +418,17 @@ fn next_persisted_submission(
     Ok(next)
 }
 
+
+
+
 /// Validates the clip and budget, advances the persisted sequential submission
 /// gate before calling `pipeline.process()`, enforces `submission <= budget.max_events`,
-/// persists Bitcoin inputs under the submission directory, persists serialized
-/// WirePackets at `wirepackets/<submission>/wirepackets`, reloads and validates
-/// the persisted packets, constructs the PSBT (prevout resolution happens inside
-/// `BitcoinPsbt::from_settlement`), verifies the settlement receipt's signing
-/// coordinate against its script, signs the PSBT, and broadcasts the Bitcoin
-/// transaction and QTM packets.
-/// Validates the clip and budget, advances the persisted sequential submission
-/// gate, processes the observed transaction, persists its inputs and transaction,
-/// then re-observes it for the authoritative spend transition. The second-pass
-/// receipt supplies the authoritative QTM commitment. Its finalized outputs and
-/// WirePackets are persisted, reloaded, validated, and the QTM packets broadcast.
+/// processes the observed transaction exactly once, persists its Bitcoin inputs,
+/// outputs, and serialized transaction, derives WirePackets from the first
+/// commitment, persists and reloads those packets, validates them against the
+/// finalized transaction and commitment, and broadcasts the QTM packets.
+///
+/// Bitcoin signing and Electrum submission are deliberately outside refresh().
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
@@ -473,19 +471,29 @@ pub async fn refresh(
     let source = observed.source;
 
     // -----------------------------------------------------------------
-    // First pass: process the observed transaction.
+    // Single pass: process the observed transaction.
     // -----------------------------------------------------------------
 
-    let Some((finalized, payload, _retained_mass, _first_commitment)) =
-    pipeline.process(substrate, observed, flow.into_flow())?
-else {
-    return Ok(None);
-};
+    let Some((finalized, payload, retained_mass, commitment)) =
+        pipeline.process(substrate, observed, flow.into_flow())?
+    else {
+        return Ok(None);
+    };
 
     let tx = &finalized.transaction;
     let txid = tx.compute_txid();
+    let commitment_hex = hex::encode(commitment);
 
-    // Validate first-pass materialized inputs.
+    println!(
+        "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} commitment={commitment_hex}",
+        tx.input.len(),
+        tx.output.len(),
+    );
+
+    // -----------------------------------------------------------------
+    // Validate materialized inputs against the finalized transaction.
+    // -----------------------------------------------------------------
+
     if payload.inputs.len() != tx.input.len()
         || payload
             .inputs
@@ -500,7 +508,10 @@ else {
         ));
     }
 
-    // Persist first-pass Bitcoin inputs.
+    // -----------------------------------------------------------------
+    // Persist Bitcoin inputs under this submission.
+    // -----------------------------------------------------------------
+
     for (input_index, input) in payload.inputs.iter().enumerate() {
         let witness = input
             .witness
@@ -528,7 +539,15 @@ else {
         })?;
     }
 
-    // Validate first-pass outputs against the finalized transaction.
+    println!(
+        "bitcoin_inputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} inputs={}",
+        payload.inputs.len(),
+    );
+
+    // -----------------------------------------------------------------
+    // Validate materialized outputs against the finalized transaction.
+    // -----------------------------------------------------------------
+
     if payload.outputs.len() != tx.output.len()
         || payload
             .outputs
@@ -546,7 +565,10 @@ else {
         ));
     }
 
-    // Persist first-pass outputs.
+    // -----------------------------------------------------------------
+    // Persist finalized Bitcoin outputs.
+    // -----------------------------------------------------------------
+
     let persisted_outputs = payload
         .outputs
         .iter()
@@ -599,9 +621,13 @@ else {
         persisted_outputs.len(),
     );
 
-    // Persist the serialized first-pass transaction.
-    // This uses the existing transaction persistence function; no PSBT
+    // -----------------------------------------------------------------
+    // Persist the serialized finalized Bitcoin transaction.
+    //
+    // This uses the existing transaction persistence function. No PSBT
     // is constructed, resolved, signed, or broadcast here.
+    // -----------------------------------------------------------------
+
     let transaction_bytes = bitcoin::consensus::serialize(tx);
 
     persist_psbt(
@@ -623,282 +649,83 @@ else {
     );
 
     // -----------------------------------------------------------------
-    // Second pass: re-observe and process the spend transition.
+    // The single pipeline.process() result supplies the commitment.
     // -----------------------------------------------------------------
 
-    let observed_transaction =
-        ObservedBitcoinTransaction::from_observedtransaction(
-            tx.clone(),
-            source,
-        );
-
-    let Some((processed_finalized, spendtxpayload, spend_retained_mass, _)) =
-    pipeline.process(
-        substrate,
-        observed_transaction,
-        flow.into_flow(),
-    )?
-else {
-    return Ok(None);
-};
-
-    let spendtx = &processed_finalized.transaction;
-    let spend_txid = spendtx.compute_txid();
-
     println!(
-        "bitcoin_spend=processed submission={submission} txid={spend_txid} inputs={} outputs={}",
-        spendtx.input.len(),
-        spendtx.output.len(),
+        "qtm_receipt=accepted submission={submission} commitment={commitment_hex}",
     );
 
     // -----------------------------------------------------------------
-    // The second-pass receipt is authoritative.
+    // Derive WirePackets from this finalized transaction and commitment.
     // -----------------------------------------------------------------
 
-    let receipt = processed_finalized
-        .receipt
-        .as_ref()
-        .ok_or_else(|| {
-            fail("authoritative spend has no settlement receipt")
-        })?;
-
-    let manifold = &receipt.event.heritage.state;
-    let coordinate = receipt.event.qtm.coordinate;
-    let commitment = receipt.event.qtm.commitment;
-    let commitment_hex = hex::encode(commitment);
-
-    // Keep the second-pass receipt values together as the authority for
-    // this spend. Signing is intentionally not performed in refresh().
-    let _ = (manifold, coordinate);
-
-    let expected_script = processed_finalized
-        .script_pubkey()
-        .ok_or_else(|| {
-            fail("authoritative spend has no finalized output script")
-        })?;
-
-    println!(
-        "qtm_spend_receipt=accepted submission={submission} commitment={commitment_hex} coordinate={}",
-        hex::encode(coordinate),
-    );
-
-    // -----------------------------------------------------------------
-    // Validate and persist authoritative second-pass inputs.
-    // -----------------------------------------------------------------
-
-    if spendtxpayload.inputs.len() != spendtx.input.len() {
-        return Err(fail(format!(
-            "spend input count mismatch: payload={} transaction={}",
-            spendtxpayload.inputs.len(),
-            spendtx.input.len(),
-        )));
-    }
-
-    for (input_index, (payload_input, tx_input)) in spendtxpayload
-        .inputs
-        .iter()
-        .zip(&spendtx.input)
-        .enumerate()
-    {
-        if payload_input.previous_output != tx_input.previous_output {
-            return Err(fail(format!(
-                "spend input outpoint mismatch: index={input_index}",
-            )));
-        }
-
-        if payload_input.script_sig != tx_input.script_sig {
-            return Err(fail(format!(
-                "spend input scriptSig mismatch: index={input_index}",
-            )));
-        }
-
-        if payload_input.witness != tx_input.witness {
-            return Err(fail(format!(
-                "spend input witness mismatch: index={input_index}",
-            )));
-        }
-
-        if payload_input.sequence != tx_input.sequence {
-            return Err(fail(format!(
-                "spend input sequence mismatch: index={input_index}",
-            )));
-        }
-
-        // Persist the authoritative second-pass input.
-        // This writes the same submission/input-index record, replacing
-        // the first-pass input record with the authoritative spend input.
-        let witness = payload_input
-            .witness
-            .iter()
-            .map(|item| item.to_vec())
-            .collect::<Vec<Vec<u8>>>();
-
-        persist_input(
-            substrate,
-            activation,
-            &network,
-            submission,
-            input_index,
-            &payload_input.previous_output.txid.to_string(),
-            payload_input.previous_output.vout,
-            payload_input.value,
-            payload_input.script_sig.as_bytes(),
-            &witness,
-            payload_input.sequence.to_consensus_u32(),
-        )
-        .map_err(|e| {
-            fail(format!(
-                "authoritative Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
-            ))
-        })?;
-
-        println!(
-            "[bitcoin-spend-input-persisted] submission={submission} input={input_index} outpoint={} value_sat={} witness_items={}",
-            payload_input.previous_output,
-            payload_input.value,
-            witness.len(),
-        );
-    }
-
-    println!(
-        "bitcoin_spend_inputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} inputs={}",
-        spendtxpayload.inputs.len(),
-    );
-
-    // -----------------------------------------------------------------
-    // Validate authoritative payload outputs.
-    // -----------------------------------------------------------------
-
-    if spendtxpayload.outputs.len() != spendtx.output.len() {
-        return Err(fail(format!(
-            "spend output count mismatch: payload={} transaction={}",
-            spendtxpayload.outputs.len(),
-            spendtx.output.len(),
-        )));
-    }
-
-    for (index, (payload_output, tx_output)) in spendtxpayload
-        .outputs
-        .iter()
-        .zip(&spendtx.output)
-        .enumerate()
-    {
-        if payload_output.vout as usize != index {
-            return Err(fail(format!(
-                "spend output vout mismatch: index={index} payload_vout={}",
-                payload_output.vout,
-            )));
-        }
-
-        if payload_output.value != tx_output.value.to_sat() {
-            return Err(fail(format!(
-                "spend output value mismatch: index={index} payload={} transaction={}",
-                payload_output.value,
-                tx_output.value.to_sat(),
-            )));
-        }
-
-        if payload_output.script_pubkey != tx_output.script_pubkey {
-            return Err(fail(format!(
-                "spend output scriptPubKey mismatch: index={index}",
-            )));
-        }
-    }
-
-    // Confirm the authoritative finalized script is represented by the
-    // authoritative payload. The receipt's script_sig is not a scriptPubKey.
-    if spendtxpayload
-        .outputs
-        .first()
-        .map(|output| &output.script_pubkey)
-        != Some(expected_script)
-    {
-        return Err(fail(
-            "authoritative payload script does not match finalized transaction script",
-        ));
-    }
-
-    // -----------------------------------------------------------------
-    // Persist outputs from the authoritative second-pass payload.
-    // -----------------------------------------------------------------
-
-    let spend_outputs = spendtxpayload
-        .outputs
-        .iter()
-        .map(|output| {
-            (
-                output.vout,
-                output.value,
-                output.script_pubkey.as_bytes().to_vec(),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    persist_outputs(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &spend_outputs,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "spend output persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    println!(
-        "bitcoin_spend_outputs=persisted submission={submission} txid={spend_txid} count={}",
-        spend_outputs.len(),
-    );
-    
-    
-    // -----------------------------------------------------------------
-    // Persist the authoritative second-pass Bitcoin transaction.
-    // -----------------------------------------------------------------
-
-    let spend_transaction_bytes =
-        bitcoin::consensus::serialize(spendtx);
-
-    persist_transaction(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &spend_transaction_bytes,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "authoritative Bitcoin transaction persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    println!(
-        "bitcoin_spend_transaction=persisted submission={submission} txid={spend_txid} bytes={}",
-        spend_transaction_bytes.len(),
-    );
-
-    // -----------------------------------------------------------------
-    // Generate WirePackets from the authoritative second-pass settlement.
-    // -----------------------------------------------------------------
-
-    let generated = processed_finalized.wire_packets(commitment);
+    let generated = finalized.wire_packets(commitment);
 
     if generated.is_empty() {
         return Err(fail(
-            "authoritative finalized settlement produced no wire packets",
+            "finalized settlement produced no wire packets",
         ));
     }
 
-    let matches = |packet: &WirePacket| {
-        packet.txid() == spend_txid && packet.commitment == commitment
-    };
-
-    if !generated.iter().all(matches) {
-        return Err(fail(
-            "generated packet does not match authoritative finalized settlement",
-        ));
+    if generated.len() != payload.outputs.len() {
+        return Err(fail(format!(
+            "wire-packet count mismatch: packets={} outputs={}",
+            generated.len(),
+            payload.outputs.len(),
+        )));
     }
+
+    // Every packet must represent the corresponding finalized output
+    // and carry this submission's first-pass commitment.
+    for (index, (packet, output)) in generated
+        .iter()
+        .zip(&payload.outputs)
+        .enumerate()
+    {
+        if packet.txid() != txid {
+            return Err(fail(format!(
+                "wire-packet txid mismatch: output={index}",
+            )));
+        }
+
+        if packet.vout() != output.vout {
+            return Err(fail(format!(
+                "wire-packet vout mismatch: output={index} packet={} payload={}",
+                packet.vout(),
+                output.vout,
+            )));
+        }
+
+        if packet.value != output.value {
+            return Err(fail(format!(
+                "wire-packet value mismatch: output={index} packet={} payload={}",
+                packet.value,
+                output.value,
+            )));
+        }
+
+        if packet.script_pubkey != output.script_pubkey {
+            return Err(fail(format!(
+                "wire-packet scriptPubKey mismatch: output={index}",
+            )));
+        }
+
+        if packet.commitment != commitment {
+            return Err(fail(format!(
+                "wire-packet commitment mismatch: output={index}",
+            )));
+        }
+    }
+
+    println!(
+        "qtm_wirepackets=derived submission={submission} txid={txid} commitment={commitment_hex} packets={}",
+        generated.len(),
+    );
+
+    // -----------------------------------------------------------------
+    // Serialize packets using the existing length-prefixed wire format.
+    // -----------------------------------------------------------------
 
     let mut packet_bytes = Vec::new();
 
@@ -906,7 +733,9 @@ else {
         let body = packet.serialize();
 
         if body.is_empty() {
-            return Err(fail("wire-packet serialization failed"));
+            return Err(fail(
+                "wire-packet serialization failed",
+            ));
         }
 
         let len = u32::try_from(body.len())
@@ -916,7 +745,10 @@ else {
         packet_bytes.extend_from_slice(&body);
     }
 
+    // -----------------------------------------------------------------
     // Persist serialized WirePackets inside the submission directory.
+    // -----------------------------------------------------------------
+
     persist_wirepackets(
         substrate,
         activation,
@@ -947,7 +779,10 @@ else {
         )));
     }
 
+    // -----------------------------------------------------------------
     // Reload and validate the canonical persisted packet file.
+    // -----------------------------------------------------------------
+
     let persisted_bytes =
         load_wirepackets(substrate, activation, &network, submission)
             .map_err(|e| {
@@ -958,21 +793,29 @@ else {
 
     let wire_packets = decode_wirepackets(&persisted_bytes)?;
 
-    if wire_packets
-        .iter()
-        .any(|packet| packet.commitment != commitment)
-    {
+    if wire_packets.len() != generated.len() {
         return Err(fail(format!(
-            "persisted wire packets do not match authoritative commitment: substrate={substrate} activation={activation} network={network} submission={submission}"
+            "persisted wire-packet count mismatch: persisted={} generated={}",
+            wire_packets.len(),
+            generated.len(),
         )));
     }
 
-    if wire_packets.len() != generated.len()
-        || !wire_packets.iter().all(matches)
+    for (index, (persisted, expected)) in wire_packets
+        .iter()
+        .zip(&generated)
+        .enumerate()
     {
-        return Err(fail(
-            "persisted packets differ from authoritative finalized submission",
-        ));
+        if persisted.txid() != expected.txid()
+            || persisted.vout() != expected.vout()
+            || persisted.value != expected.value
+            || persisted.script_pubkey != expected.script_pubkey
+            || persisted.commitment != commitment
+        {
+            return Err(fail(format!(
+                "persisted wire packet differs from generated packet: index={index}",
+            )));
+        }
     }
 
     println!(
@@ -991,21 +834,29 @@ else {
         pipeline.miner().broadcaster.publish(packet);
     }
 
-    let observed_spend =
+    println!(
+        "qtm_wirepackets=broadcast submission={submission} commitment={commitment_hex} packets={}",
+        generated.len(),
+    );
+
+    // Return the finalized transaction as the observed transaction.
+    // No second pipeline.process() pass is performed.
+    let observed_finalized =
         ObservedBitcoinTransaction::from_observedtransaction(
-            spendtx.clone(),
+            tx.clone(),
             source,
         );
-        
 
     Ok(Some((
-        processed_finalized,
-        observed_spend,
-        spend_retained_mass,
+        finalized,
+        observed_finalized,
+        retained_mass,
         commitment,
         submission,
     )))
 }
+
+
 
 /// Decode a length-prefixed WirePacket blob produced by
 /// `persist_wirepackets` / `load_wirepackets`.
