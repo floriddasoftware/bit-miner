@@ -222,6 +222,36 @@ impl BitcoinInput {
         (retained, input)
     }
 
+
+/// Sign a native SegWit P2WPKH input using an authoritative QP event receipt.
+///
+/// The event receipt supplies:
+/// - The post-transition QuantPerm manifold.
+/// - The QTM coordinate used as the signing private key.
+///
+/// The previous-output script and value must come from the actual UTXO.
+#[inline]
+pub fn sign_with_event(
+    &mut self,
+    event_receipt: &EventReceipt,
+    transaction: &bitcoin::Transaction,
+    input_index: usize,
+    previous_output_value: u64,
+    previous_output_script: &ScriptBuf,
+) -> Result<Retain, SigningError> {
+    let manifold = &event_receipt.event.heritage.state;
+    let private_key = event_receipt.event.qtm.coordinate;
+
+    self.sign(
+        manifold,
+        private_key,
+        transaction,
+        input_index,
+        previous_output_value,
+        previous_output_script,
+    )
+}
+
 /// Fill and sign a native SegWit P2WPKH input.
 #[inline]
 pub fn sign(
