@@ -78,6 +78,17 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         &network,
     )?;
 
+    // Take ownership of the inbound TCP receiver exactly once.
+    let mut inbound = pipeline
+        .miner_mut()
+        .take_inbound()
+        .ok_or_else(|| {
+            IoError::new(
+                ErrorKind::AlreadyExists,
+                "inbound TCP receiver already taken",
+            )
+        })?;
+
     let mut windows = pipeline
         .miner()
         .clips()
