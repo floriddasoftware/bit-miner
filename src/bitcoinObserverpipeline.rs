@@ -1,4 +1,3 @@
-
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
