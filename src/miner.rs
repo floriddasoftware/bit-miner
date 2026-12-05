@@ -8,7 +8,7 @@ use quantom_value::{Heritage, QuantPerm, Retain};
 
 use qp_hd::{PersistedEvent, QuantumTransaction};
 
-use crate::broadcast::Broadcaster;
+use crate::broadcast::{Broadcaster, WirePacket};
 
 pub struct ActiveClip {
     pub substrate: String,
@@ -44,6 +44,14 @@ impl Miner {
     pub fn clips(&self) -> &[ActiveClip] {
         &self.clips
     }
+    
+/// Transfers ownership of the inbound TCP packet receiver.
+#[inline]
+pub fn take_inbound(
+    &mut self,
+) -> Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>> {
+    self.broadcaster.take_inbound()
+}
 
     #[inline(always)]
     pub fn clip(&self, substrate: &str) -> Option<&ActiveClip> {
