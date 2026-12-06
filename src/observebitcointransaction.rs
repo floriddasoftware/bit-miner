@@ -1,23 +1,25 @@
+
 use bitcoin::{
     Amount,
     ScriptBuf,
     TxIn,
     Txid,
 };
+
 use qtm_graph::graph::frame::Direction;
 use quantom_value::QuantPerm;
-use qp_hd::protocolvalue::Qtm;
 
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
+    broadcast::FinalizedSettlement,
     observestream::{
         BitcoinObservation,
         BitcoinObservationSource,
     },
+    qpeventreceipt::EventReceipt,
     qpoutputsbitcoininput::BitcoinInput,
 };
-use crate::broadcast::FinalizedSettlement;
 
 type ObservationResult<T> =
     Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -115,13 +117,21 @@ impl ObservedBitcoinTransaction {
                 )
             })?;
 
-        if transaction.compute_txid()
-            != finalizedsettlement.transaction.compute_txid()
-        {
+        // Compare the complete transaction, including witness data.
+        // Comparing txids alone would not detect a different witness.
+        let supplied_bytes =
+            bitcoin::consensus::encode::serialize(&transaction);
+
+        let finalized_bytes =
+            bitcoin::consensus::encode::serialize(
+                &finalizedsettlement.transaction,
+            );
+
+        if supplied_bytes != finalized_bytes {
             return Err(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "Transaction does not match finalized settlement",
+                    "Transaction does not exactly match finalized settlement",
                 )
                 .into(),
             );
@@ -176,14 +186,14 @@ impl ObservedBitcoinTransaction {
 
     #[inline(always)]
     pub fn new_transaction(
-        manifold: &QuantPerm,
+        event_receipt: &EventReceipt,
         inputs: Vec<BitcoinInput>,
         source: BitcoinObservationSource,
         direction: &Direction,
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload)> {
         Self::new_transact(
-            manifold,
+            event_receipt,
             inputs,
             source,
             direction,
@@ -191,9 +201,22 @@ impl ObservedBitcoinTransaction {
         )
     }
 
-    #[inline(always)]
+    /// Construct, sign, and validate a Bitcoin transaction.
+    ///
+    /// Sequence:
+    /// 1. Construct outputs.
+    /// 2. Build the exact unsigned transaction.
+    /// 3. Sign each input against its actual previous-output value
+    ///    and script using the EventReceipt.
+    /// 4. Install each resulting signature witness.
+    /// 5. Validate the signed transaction and fee accounting.
+    /// 6. Return the signed transaction and synchronized payload.
+    ///
+    /// No transaction is considered finalized by this method until
+    /// every input has been signed and validated.
+    #[inline]
     pub fn new_transact(
-        manifold: &QuantPerm,
+        event_receipt: &EventReceipt,
         inputs: Vec<BitcoinInput>,
         source: BitcoinObservationSource,
         direction: &Direction,
@@ -209,10 +232,13 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // The QTM coordinate is used only for output script assignment.
-        let coordinate = Qtm::derive_coordinate(manifold);
+        let manifold = &event_receipt.event.heritage.state;
+        let coordinate = event_receipt.event.qtm.coordinate;
 
-        // Assign outputs from the current inputs.
+        // ---------------------------------------------------------
+        // 1. Construct outputs.
+        // ---------------------------------------------------------
+
         let mut outputs = Vec::with_capacity(inputs.len());
         let mut total_fee = 0u64;
 
@@ -228,25 +254,26 @@ impl ObservedBitcoinTransaction {
 
             let fee = BitcoinPayload::replay_sat(input.value);
 
-            // Restore input - fee = output.
-            let output_value = input.value.checked_sub(fee).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Input {} value ({} sat) is less than replay fee ({} sat)",
-                        position,
-                        input.value,
-                        fee,
-                    ),
-                )
-            })?;
+            let output_value =
+                input.value.checked_sub(fee).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Input {} value ({} sat) is less than replay fee ({} sat)",
+                            position,
+                            input.value,
+                            fee,
+                        ),
+                    )
+                })?;
 
-            total_fee = total_fee.checked_add(fee).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Total replay fee overflow",
-                )
-            })?;
+            total_fee =
+                total_fee.checked_add(fee).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Total replay fee overflow",
+                    )
+                })?;
 
             let (mut output, _) = BitcoinOutput::new(
                 manifold,
@@ -274,9 +301,11 @@ impl ObservedBitcoinTransaction {
             outputs.push(output);
         }
 
-        // Materialize the payload after outputs are assigned.
-        // Input script_sig and witness remain unchanged.
-        let payload = BitcoinPayload::new(
+        // ---------------------------------------------------------
+        // 2. Build the payload and exact unsigned transaction.
+        // ---------------------------------------------------------
+
+        let mut payload = BitcoinPayload::new(
             inputs,
             outputs,
         );
@@ -284,7 +313,7 @@ impl ObservedBitcoinTransaction {
         let heritage = direction.heritage();
         let transition_delta = heritage.transition.delta;
 
-        let weight = u64::try_from(
+        let replay_mass = u64::try_from(
             payload.replay_mass(&heritage.state),
         )
         .map_err(|error| {
@@ -296,15 +325,14 @@ impl ObservedBitcoinTransaction {
             )
         })?;
 
-        // Materialize the transaction from the payload inputs.
         let transaction_inputs = payload
             .inputs
             .iter()
             .map(|input| TxIn {
                 previous_output: input.previous_output,
-                script_sig: input.script_sig.clone(),
+                script_sig: ScriptBuf::new(),
                 sequence: input.sequence,
-                witness: input.witness.clone(),
+                witness: bitcoin::Witness::new(),
             })
             .collect::<Vec<_>>();
 
@@ -342,13 +370,13 @@ impl ObservedBitcoinTransaction {
                 )
             })?;
 
-        // Verify input - output = actual fee.
-        let actual_fee = input_value.checked_sub(output_value).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Materialized outputs exceed input value",
-            )
-        })?;
+        let actual_fee =
+            input_value.checked_sub(output_value).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Materialized outputs exceed input value",
+                )
+            })?;
 
         if actual_fee != total_fee {
             return Err(
@@ -364,45 +392,268 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        let transaction = bitcoin::Transaction {
+        let mut transaction = bitcoin::Transaction {
             version: bitcoin::transaction::Version(1),
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: transaction_inputs,
             output: transaction_outputs,
         };
 
+        // Retain the unsigned txid. Witness installation must not
+        // change the txid because witness data is excluded from txid.
+        let unsigned_txid = transaction.compute_txid();
+
         eprintln!(
-            "[bitcoin-materialized] inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={} replay_mass={} submission={}",
+            "[bitcoin-unsigned] txid={} inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={}",
+            unsigned_txid,
             transaction.input.len(),
             transaction.output.len(),
             input_value,
             output_value,
             actual_fee,
-            weight,
+        );
+
+        // ---------------------------------------------------------
+        // 3. Sign every input using the EventReceipt.
+        // ---------------------------------------------------------
+
+        for (index, input) in payload.inputs.iter_mut().enumerate() {
+            let previous_output_value = input.value;
+
+            // Preserve the actual locking script from the observed
+            // previous transaction output.
+            let previous_output_script =
+                input.previous_output_scriptpubkey.clone();
+
+            input
+                .sign_with_event(
+                    event_receipt,
+                    &transaction,
+                    index,
+                    previous_output_value,
+                    &previous_output_script,
+                )
+                .map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Bitcoin input {} signing failed: {}",
+                            index,
+                            error,
+                        ),
+                    )
+                })?;
+
+            // -----------------------------------------------------
+            // 4. Install the signature witness into the transaction.
+            // -----------------------------------------------------
+
+            let transaction_input =
+                transaction.input.get_mut(index).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Signed input {} is missing from transaction",
+                            index,
+                        ),
+                    )
+                })?;
+
+            transaction_input.script_sig = input.script_sig.clone();
+            transaction_input.witness = input.witness.clone();
+
+            eprintln!(
+                "[bitcoin-input-signed] index={} outpoint={} value_sat={} witness_items={} witness_bytes={}",
+                index,
+                input.previous_output,
+                input.value,
+                input.witness.len(),
+                input.witness.size(),
+            );
+        }
+
+        // ---------------------------------------------------------
+        // 5. Validate the completed signed transaction.
+        // ---------------------------------------------------------
+
+        if transaction.input.len() != payload.inputs.len() {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Signed transaction input count does not match payload",
+                )
+                .into(),
+            );
+        }
+
+        for (index, (transaction_input, payload_input)) in transaction
+            .input
+            .iter()
+            .zip(payload.inputs.iter())
+            .enumerate()
+        {
+            if transaction_input.previous_output
+                != payload_input.previous_output
+            {
+                return Err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Signed transaction outpoint mismatch at input {}",
+                            index,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+
+            if transaction_input.script_sig != payload_input.script_sig
+                || transaction_input.witness != payload_input.witness
+            {
+                return Err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Signed transaction unlocking data mismatch at input {}",
+                            index,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+
+            let witness_items: Vec<&[u8]> =
+                transaction_input.witness.iter().collect();
+
+            if witness_items.len() != 2
+                || witness_items[0].len() < 2
+                || witness_items[1] != payload_input.public_key.to_bytes()
+            {
+                return Err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Input {} does not contain a complete P2WPKH signature witness",
+                            index,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+
+            if !transaction_input.script_sig.is_empty() {
+                return Err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Native SegWit input {} must have an empty scriptSig",
+                            index,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+        }
+
+        // Witness data must not alter the non-witness transaction ID.
+        let signed_txid = transaction.compute_txid();
+
+        if signed_txid != unsigned_txid {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Transaction txid changed after witness installation",
+                )
+                .into(),
+            );
+        }
+
+        // Recompute value accounting from the final transaction.
+        let final_output_value = transaction
+            .output
+            .iter()
+            .try_fold(0u64, |total, output| {
+                total.checked_add(output.value.to_sat())
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Final transaction output value overflow",
+                )
+            })?;
+
+        let final_fee =
+            input_value.checked_sub(final_output_value).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Final transaction outputs exceed input value",
+                )
+            })?;
+
+        if final_fee != actual_fee || final_fee != total_fee {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Final signed transaction fee mismatch: expected={} actual={}",
+                        total_fee,
+                        final_fee,
+                    ),
+                )
+                .into(),
+            );
+        }
+
+        // Refresh the payload mass after signature witnesses have
+        // been installed.
+        let final_replay_mass = u64::try_from(
+            payload.replay_mass(&heritage.state),
+        )
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Final signed payload replay mass exceeds supported range: {error}"
+                ),
+            )
+        })?;
+
+        eprintln!(
+            "[bitcoin-signed-validated] txid={} inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={} replay_mass={} submission={}",
+            signed_txid,
+            transaction.input.len(),
+            transaction.output.len(),
+            input_value,
+            final_output_value,
+            final_fee,
+            final_replay_mass,
             submission,
         );
+
+        // ---------------------------------------------------------
+        // 6. Return only the validated signed transaction.
+        // ---------------------------------------------------------
 
         let observed = Self {
             observation: None,
             source,
-            txid: transaction.compute_txid(),
+            txid: signed_txid,
             coinbase: Self::is_coinbase(&transaction),
             transaction,
-            fee: Some(actual_fee),
-            weight: Some(weight),
+            fee: Some(final_fee),
+            weight: Some(replay_mass),
             depends: None,
             template_index: Some(submission),
             transition_delta: Some(transition_delta),
         };
 
         eprintln!(
-            "[bitcoin-materialized-complete] txid={} coinbase={} inputs={} outputs={} fee_sat={} replay_mass={} submission={}",
+            "[bitcoin-materialized-complete] txid={} coinbase={} inputs={} outputs={} fee_sat={} submission={}",
             observed.txid,
             observed.coinbase,
             observed.transaction.input.len(),
             observed.transaction.output.len(),
-            actual_fee,
-            weight,
+            final_fee,
             submission,
         );
 
