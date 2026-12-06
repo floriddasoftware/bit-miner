@@ -1,10 +1,10 @@
+
 use bitcoin::{sighash::EcdsaSighashType, Transaction};
 
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
     qp44::{Flow, QP44Event},
-    PersistedEvent,
 };
 
 use qtm_graph::graph::{
@@ -119,6 +119,7 @@ impl BitcoinObservationPipeline {
         observed: ObservedBitcoinTransaction,
         flow: CapturedFlow,
         authorization_states: &[AuthorizationState],
+        submission: usize,
     ) -> Result<
         Option<(
             FinalizedSettlement,
@@ -162,25 +163,6 @@ impl BitcoinObservationPipeline {
                     "miner submission did not retain its transaction".into(),
                 )
             })?;
-
-        let submission = {
-            let exile = match &transaction.constant {
-                PersistedEvent::Exile(event) => event,
-                PersistedEvent::Transit(_) => {
-                    return Err(SettlementError::Backend(
-                        "submission root must resolve to an exile constant".into(),
-                    ));
-                }
-            };
-
-            usize::try_from(exile.heritage.state.activations())
-                .map_err(|error| {
-                    SettlementError::Backend(format!(
-                        "submission ordinal cannot be represented as usize: {}",
-                        error,
-                    ))
-                })?
-        };
 
         let receive = transaction.receive(
             substrate,
