@@ -6,7 +6,6 @@ use bitcoin::{
 };
 
 use qtm_graph::graph::frame::Direction;
-use quantom_value::QuantPerm;
 
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
