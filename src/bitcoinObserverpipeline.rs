@@ -111,17 +111,6 @@ impl BitcoinObservationPipeline {
         CapturedFlow::capture(flow)
     }
 
-    /// Processes an observed Bitcoin transaction.
-    ///
-    /// Authorization states are indexed by the original transaction
-    /// output index (vout).
-    ///
-    /// The receive EventReceipt is created before collection.
-    /// The collector preserves actual previous-output scripts and
-    /// prepares one assigned consolidation destination output.
-    ///
-    /// Returns the signed and relayed settlement, payload, aggregate
-    /// input value, QTM commitment, and initial confirmation report.
     pub fn process(
         &mut self,
         substrate: &str,
@@ -141,10 +130,6 @@ impl BitcoinObservationPipeline {
         if !self.chain.active {
             return Ok(None);
         }
-
-        // ---------------------------------------------------------
-        // 1. Miner submission.
-        // ---------------------------------------------------------
 
         self.miner
             .clip(substrate)
@@ -176,14 +161,9 @@ impl BitcoinObservationPipeline {
                 )
             })?;
 
-        // ---------------------------------------------------------
-        // 2. Exile observation.
-        // ---------------------------------------------------------
-
-        let submission_index = {
+        let submission = {
             let exile = match &transaction.constant {
                 PersistedEvent::Exile(event) => event,
-
                 PersistedEvent::Transit(_) => {
                     return Err(SettlementError::Backend(
                         "submission root must resolve to an exile constant".into(),
@@ -191,24 +171,14 @@ impl BitcoinObservationPipeline {
                 }
             };
 
-            let submission_ordinal =
-                exile.heritage.state.activations();
-
-            usize::try_from(submission_ordinal)
+            usize::try_from(exile.heritage.state.activations())
                 .map_err(|error| {
                     SettlementError::Backend(format!(
-                        "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
-                        substrate,
-                        self.activation,
-                        self.network,
+                        "submission ordinal cannot be represented as usize: {}",
                         error,
                     ))
                 })?
         };
-
-        // ---------------------------------------------------------
-        // 3. Receive transition.
-        // ---------------------------------------------------------
 
         let receive = transaction.receive(
             substrate,
@@ -247,10 +217,6 @@ impl BitcoinObservationPipeline {
             SettlementError::Backend(error.to_string())
         })?;
 
-        // ---------------------------------------------------------
-        // 4. Collect authorized inputs and assigned destination.
-        // ---------------------------------------------------------
-
         let (
             bitcoin_inputs,
             bitcoin_outputs,
@@ -262,12 +228,7 @@ impl BitcoinObservationPipeline {
             authorization_states,
         )?;
 
-        // Preserve the retained input depth on the receive event.
         event_receipt.event.depth = depth;
-
-        // ---------------------------------------------------------
-        // 5. Materialize, sign, and relay the settlement.
-        // ---------------------------------------------------------
 
         let Some((
             finalized,
@@ -281,7 +242,7 @@ impl BitcoinObservationPipeline {
             total_value_sat,
             event_receipt,
             observed,
-            submission_index,
+            submission,
         )?
         else {
             return Ok(None);
@@ -296,10 +257,6 @@ impl BitcoinObservationPipeline {
         )))
     }
 
-    /// Collect authorized inputs and prepare the consolidation output.
-    ///
-    /// The output is assigned here and must be consumed unchanged by
-    /// settlement materialization.
     #[inline(always)]
     pub fn bitcoin_inputs(
         &mut self,
@@ -347,13 +304,13 @@ impl BitcoinObservationPipeline {
 
         if bitcoin_inputs.is_empty() {
             return Err(SettlementError::Unsupported(
-                "cannot materialize settlement without authorized Bitcoin inputs",
+                "cannot materialize settlement without Bitcoin inputs",
             ));
         }
 
         if bitcoin_outputs.len() != 1 {
             return Err(SettlementError::Backend(format!(
-                "consolidation requires exactly one assigned destination output; received {}",
+                "consolidation requires exactly one destination output; received {}",
                 bitcoin_outputs.len(),
             )));
         }
@@ -366,12 +323,11 @@ impl BitcoinObservationPipeline {
             ));
         }
 
-        // ---------------------------------------------------------
-        // 1. Materialize the unsigned transaction.
-        //
-        // This preserves the collector's inputs and destination.
-        // No output signing or destination reassignment occurs.
-        // ---------------------------------------------------------
+        if observed.transaction.compute_txid() != observed.txid {
+            return Err(SettlementError::Backend(
+                "observed transaction txid does not match its transaction".into(),
+            ));
+        }
 
         let source = observed.source.clone();
 
@@ -393,21 +349,6 @@ impl BitcoinObservationPipeline {
             ))
         })?;
 
-        // ---------------------------------------------------------
-        // 2. Sign every spending input and install its witness.
-        //
-        // The EventReceipt supplies the authoritative post-receive
-        // QTM coordinate and Heritage state.
-        //
-        // BitcoinInput::sign_with_event validates:
-        // - The transaction outpoint.
-        // - The previous-output value.
-        // - The assigned public key.
-        // - The actual previous-output P2WPKH script.
-        //
-        // It then creates the BIP143 SIGHASH_ALL witness.
-        // ---------------------------------------------------------
-
         if materialized.transaction.input.len() != payload.inputs.len() {
             return Err(SettlementError::Backend(format!(
                 "transaction input count {} differs from payload input count {}",
@@ -416,12 +357,60 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        for (input_index, input) in
-            payload.inputs.iter_mut().enumerate()
-        {
-            let previous_output_value = input.value;
-            let previous_output_script =
-                input.previous_output_scriptpubkey.clone();
+        let payload_input_value = payload
+            .inputs
+            .iter()
+            .try_fold(0u128, |total, input| {
+                total.checked_add(u128::from(input.value))
+            })
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "aggregate payload input value overflowed u128".into(),
+                )
+            })?;
+
+        if payload_input_value != total_value_sat {
+            return Err(SettlementError::Backend(format!(
+                "collector input total mismatch: expected={} actual={}",
+                total_value_sat,
+                payload_input_value,
+            )));
+        }
+
+        for (input_index, input) in payload.inputs.iter_mut().enumerate() {
+            if input.previous_output.txid != observed.txid {
+                return Err(SettlementError::Backend(format!(
+                    "input {} references txid {}, expected observed txid {}",
+                    input_index,
+                    input.previous_output.txid,
+                    observed.txid,
+                )));
+            }
+
+            let previous_output = observed
+                .transaction
+                .output
+                .get(input.previous_output.vout as usize)
+                .ok_or_else(|| {
+                    SettlementError::Backend(format!(
+                        "input {} references missing previous output vout={}",
+                        input_index,
+                        input.previous_output.vout,
+                    ))
+                })?;
+
+            let previous_output_value = previous_output.value.to_sat();
+
+            if previous_output_value != input.value {
+                return Err(SettlementError::Backend(format!(
+                    "input {} previous-output value mismatch: outpoint={} payload={}",
+                    input_index,
+                    previous_output_value,
+                    input.value,
+                )));
+            }
+
+            let previous_output_script = &previous_output.script_pubkey;
 
             input
                 .sign_with_event(
@@ -429,12 +418,13 @@ impl BitcoinObservationPipeline {
                     &materialized.transaction,
                     input_index,
                     previous_output_value,
-                    &previous_output_script,
+                    previous_output_script,
                 )
                 .map_err(|error| {
                     SettlementError::Backend(format!(
-                        "Bitcoin input signing failed at input {}: {}",
+                        "Bitcoin input signing failed at input {} outpoint={}: {}",
                         input_index,
+                        input.previous_output,
                         error,
                     ))
                 })?;
@@ -448,7 +438,7 @@ impl BitcoinObservationPipeline {
 
             if input.witness.len() != 2 {
                 return Err(SettlementError::Backend(format!(
-                    "P2WPKH input {} must contain exactly two witness items; received {}",
+                    "P2WPKH input {} must contain two witness items; received {}",
                     input_index,
                     input.witness.len(),
                 )));
@@ -465,22 +455,23 @@ impl BitcoinObservationPipeline {
                     ))
                 })?;
 
-            // Install the actual unlocking data into the transaction
-            // that will be finalized and relayed.
+            if transaction_input.previous_output != input.previous_output {
+                return Err(SettlementError::Backend(format!(
+                    "materialized input {} outpoint differs from payload",
+                    input_index,
+                )));
+            }
+
             transaction_input.script_sig = input.script_sig.clone();
             transaction_input.witness = input.witness.clone();
         }
-
-        // ---------------------------------------------------------
-        // 3. Verify all inputs are signed before finalization.
-        // ---------------------------------------------------------
 
         for (input_index, transaction_input) in
             materialized.transaction.input.iter().enumerate()
         {
             if !transaction_input.script_sig.is_empty() {
                 return Err(SettlementError::Backend(format!(
-                    "native SegWit input {} has an unexpected scriptSig",
+                    "native SegWit input {} has a nonempty scriptSig",
                     input_index,
                 )));
             }
@@ -496,8 +487,6 @@ impl BitcoinObservationPipeline {
         let txid = materialized.transaction.compute_txid();
         let wtxid = materialized.transaction.compute_wtxid();
 
-        // Keep the observed transaction wrapper synchronized with
-        // the now-signed transaction.
         materialized.txid = txid;
 
         eprintln!(
@@ -508,13 +497,6 @@ impl BitcoinObservationPipeline {
             materialized.transaction.output.len(),
             submission,
         );
-
-        // ---------------------------------------------------------
-        // 4. Build the finalized settlement receipt.
-        //
-        // The original EventReceipt is consumed here. Its Heritage
-        // is balanced without cloning or reconstructing a Direction.
-        // ---------------------------------------------------------
 
         let crate::qpeventreceipt::EventReceipt {
             event,
@@ -548,13 +530,6 @@ impl BitcoinObservationPipeline {
             Some(submission),
         );
 
-        // ---------------------------------------------------------
-        // 5. Queue the signed transaction for Electrum relay.
-        //
-        // submit() confirms local queue acceptance only. The
-        // Electrum worker reports network acceptance asynchronously.
-        // ---------------------------------------------------------
-
         let relay_txid = self
             .electrum
             .submit(finalized.transaction.clone())
@@ -572,10 +547,6 @@ impl BitcoinObservationPipeline {
                 finalized.txid(),
             )));
         }
-
-        // ---------------------------------------------------------
-        // 6. Persist the authoritative receive event.
-        // ---------------------------------------------------------
 
         let receipt = finalized
             .receipt
@@ -618,10 +589,6 @@ impl BitcoinObservationPipeline {
         )))
     }
 }
-
-// -------------------------------------------------------------
-// Captured flow
-// -------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapturedFlow {
