@@ -479,6 +479,30 @@ pub async fn refresh(
     else {
         return Ok(None);
     };
+    
+let finalized_bytes = encode_finalized(&finalized)?;
+
+persist_finalized(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &finalized_bytes,
+)
+.map_err(|e| {
+    fail(format!(
+        "finalized settlement persistence failed: \
+         substrate={substrate} activation={activation} \
+         network={network} submission={submission}: {e}"
+    ))
+})?;
+
+println!(
+    "finalized_settlement=persisted \
+     substrate={substrate} activation={activation} \
+     network={network} submission={submission} bytes={}",
+    finalized_bytes.len(),
+);
 
     let tx = &finalized.transaction;
     let txid = tx.compute_txid();
