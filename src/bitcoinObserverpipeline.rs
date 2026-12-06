@@ -1,3 +1,4 @@
+
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
@@ -5,13 +6,14 @@ use qp_hd::{
     PersistedEvent,
 };
 
-use qtm_graph::graph::scale::Scale;
-use quantom_value::QuantPerm;
+use qtm_graph::graph::{
+    frame::Depth,
+    scale::Scale,
+};
 
 use crate::{
     bitcoinpayload::BitcoinPayload,
     bitcoinutxocollector::BitcoinUTXOCollector,
-    bit_block::derive_p2wpkh_witness,
     broadcast::{
         ElectrumBroadcastService,
         FinalizedSettlement,
@@ -22,7 +24,10 @@ use crate::{
     qpoutputsbitcoininput::BitcoinInput,
     render::RenderState,
     settlement::{SettlementEngine, SettlementError},
-    sharedtypes::SettlementState,
+    sharedtypes::{
+        AuthorizationState,
+        SettlementState,
+    },
 };
 
 pub struct BitcoinObservationPipeline {
@@ -101,16 +106,20 @@ impl BitcoinObservationPipeline {
         CapturedFlow::capture(flow)
     }
 
-    /// Processes an observed Bitcoin transaction through the miner.
+    /// Processes an observed Bitcoin transaction.
     ///
-    /// The caller-supplied CapturedFlow is preserved and applied to
-    /// the receive transition. The pipeline does not impose Receive
-    /// or Change independently of the caller.
+    /// Authorization states are indexed by the original transaction
+    /// output index (vout).
+    ///
+    /// The receive EventReceipt is created before collection so that
+    /// the collector can verify the actual previous-output scripts
+    /// against the authoritative QTM signing key.
     pub fn process(
         &mut self,
         substrate: &str,
         observed: ObservedBitcoinTransaction,
         flow: CapturedFlow,
+        authorization_states: &[AuthorizationState],
     ) -> Result<
         Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
         SettlementError,
@@ -154,15 +163,10 @@ impl BitcoinObservationPipeline {
             })?;
 
         // ---------------------------------------------------------
-        // Exile observation and Bitcoin input collection.
+        // Exile observation.
         // ---------------------------------------------------------
 
-        let (
-            bitcoin_inputs,
-            retained_mass,
-            depth,
-            submission_index,
-        ) = {
+        let submission_index = {
             let exile = match &transaction.constant {
                 PersistedEvent::Exile(event) => event,
 
@@ -176,37 +180,22 @@ impl BitcoinObservationPipeline {
             let submission_ordinal =
                 exile.heritage.state.activations();
 
-            let submission_index =
-                usize::try_from(submission_ordinal)
-                    .map_err(|error| {
-                        SettlementError::Backend(format!(
-                            "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
-                            substrate,
-                            self.activation,
-                            self.network,
-                            error,
-                        ))
-                    })?;
-
-            let (bitcoin_inputs, retained_mass, depth) =
-                self.utxo.collect(
-                    &observed,
-                    &exile.heritage.state,
-                )?;
-
-            (
-                bitcoin_inputs,
-                retained_mass,
-                depth,
-                submission_index,
-            )
+            usize::try_from(submission_ordinal)
+                .map_err(|error| {
+                    SettlementError::Backend(format!(
+                        "submission ordinal cannot be represented as usize: substrate={} activation={} network={}: {}",
+                        substrate,
+                        self.activation,
+                        self.network,
+                        error,
+                    ))
+                })?
         };
 
         // ---------------------------------------------------------
         // Receive transition.
         // ---------------------------------------------------------
 
-        // Apply the exact flow supplied by the caller.
         let receive = transaction.receive(
             substrate,
             flow.into_flow(),
@@ -229,13 +218,14 @@ impl BitcoinObservationPipeline {
             structural_value: direction.event.structural_value(),
         };
 
+        // Collection depth is attached after the receipt is created.
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
-            depth,
+            depth: Depth::new("qp/payload"),
         };
 
-        let event_receipt = EventReceipt::new(
+        let mut event_receipt = EventReceipt::new(
             event,
             SettlementState::Pending,
             locked,
@@ -245,14 +235,31 @@ impl BitcoinObservationPipeline {
         })?;
 
         // ---------------------------------------------------------
+        // Authorization-aware Bitcoin input collection.
+        // ---------------------------------------------------------
+
+        let (
+            bitcoin_inputs,
+            total_value_sat,
+            depth,
+        ) = self.utxo.collect(
+            &observed,
+            &event_receipt,
+            authorization_states,
+        )?;
+
+        // Preserve the retained input depth on the receive event.
+        event_receipt.event.depth = depth;
+
+        // ---------------------------------------------------------
         // Settlement materialization and persistence.
         // ---------------------------------------------------------
 
-        let Some((finalized, payload, retained_mass)) =
+        let Some((finalized, payload, total_value_sat)) =
             self.advance_materialize(
                 substrate,
                 bitcoin_inputs,
-                retained_mass,
+                total_value_sat,
                 event_receipt,
                 observed,
                 submission_index,
@@ -264,33 +271,39 @@ impl BitcoinObservationPipeline {
         Ok(Some((
             finalized,
             payload,
-            retained_mass,
+            total_value_sat,
             commitment,
         )))
     }
 
+    /// Collect authorized inputs using the supplied EventReceipt.
     #[inline(always)]
     pub fn bitcoin_inputs(
         &mut self,
         observed: &ObservedBitcoinTransaction,
-        manifold: &QuantPerm,
+        event_receipt: &EventReceipt,
+        authorization_states: &[AuthorizationState],
     ) -> Result<
         (
             Vec<BitcoinInput>,
             u128,
-            qtm_graph::graph::frame::Depth,
+            Depth,
         ),
         SettlementError,
     > {
-        self.utxo.collect(observed, manifold)
+        self.utxo.collect(
+            observed,
+            event_receipt,
+            authorization_states,
+        )
     }
 
     #[inline(always)]
     pub fn advance_materialize(
         &mut self,
         substrate: &str,
-        mut bitcoin_inputs: Vec<BitcoinInput>,
-        _retained_mass: u128,
+        bitcoin_inputs: Vec<BitcoinInput>,
+        total_value_sat: u128,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
         submission: usize,
@@ -302,38 +315,18 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
-        // ---------------------------------------------------------
-        // Derive and install the received QTM witness.
-        // ---------------------------------------------------------
-
-        let coordinate = event_receipt.event.qtm.coordinate;
-
-        let witness = derive_p2wpkh_witness(coordinate)
-            .map_err(|error| {
-                SettlementError::Backend(format!(
-                    "failed to derive P2WPKH witness from QTM coordinate: {error}",
-                ))
-            })?;
-
-        for input in bitcoin_inputs.iter_mut() {
-            input.witness = witness.clone();
+        if bitcoin_inputs.is_empty() {
+            return Err(SettlementError::Unsupported(
+                "cannot materialize settlement without authorized Bitcoin inputs",
+            ));
         }
 
-        // Recalculate retained mass after witness installation.
-        // BitcoinInput::deep includes witness mass.
-        let manifold = &event_receipt.event.heritage.state;
-
-        let retained_mass = bitcoin_inputs
-            .iter()
-            .enumerate()
-            .fold(0u128, |mass, (position, input)| {
-                mass.saturating_add(
-                    input.deep(manifold, position).mass,
-                )
-            });
-
         // ---------------------------------------------------------
-        // Materialize only after the witness is installed.
+        // Materialize using the actual collected inputs.
+        //
+        // Do not install derive_p2wpkh_witness() here.
+        // That helper produces an unsigned witness template, not
+        // a valid transaction signature.
         // ---------------------------------------------------------
 
         let (finalized, payload) =
@@ -344,7 +337,10 @@ impl BitcoinObservationPipeline {
                 submission,
             )?;
 
-        // The finalized receipt is authoritative for persistence.
+        // ---------------------------------------------------------
+        // Validate finalized receipt.
+        // ---------------------------------------------------------
+
         let receipt = finalized
             .receipt
             .as_ref()
@@ -354,6 +350,10 @@ impl BitcoinObservationPipeline {
                 )
             })?;
 
+        // ---------------------------------------------------------
+        // Persist the authoritative receive event.
+        // ---------------------------------------------------------
+
         qp_hd::commands::persist_network_event(
             substrate,
             self.activation,
@@ -361,18 +361,27 @@ impl BitcoinObservationPipeline {
             &receipt.event,
         )?;
 
+        println!(
+            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} total_value_sat={} txid={}",
+            substrate,
+            self.activation,
+            self.network,
+            submission,
+            payload.input_count(),
+            total_value_sat,
+            finalized.txid(),
+        );
+
         Ok(Some((
             finalized,
             payload,
-            retained_mass,
+            total_value_sat,
         )))
     }
 }
 
 // -------------------------------------------------------------
 // Captured flow
-//
-// Module-level type: intentionally outside the pipeline impl.
 // -------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
