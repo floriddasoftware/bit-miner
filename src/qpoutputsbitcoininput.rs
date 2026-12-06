@@ -45,8 +45,14 @@ pub enum SigningError {
     PreviousOutputMismatch {
         index: usize,
     },
+    PreviousOutputValueMismatch {
+        index: usize,
+    },
     InvalidPrivateKey(String),
     PreviousOutputScriptMismatch {
+        index: usize,
+    },
+    PublicKeyMismatch {
         index: usize,
     },
     Sighash(String),
@@ -75,6 +81,12 @@ impl fmt::Display for SigningError {
                 index,
             ),
 
+            Self::PreviousOutputValueMismatch { index } => write!(
+                f,
+                "previous-output value does not match BitcoinInput at index {}",
+                index,
+            ),
+
             Self::InvalidPrivateKey(error) => write!(
                 f,
                 "invalid Bitcoin private key: {}",
@@ -84,6 +96,12 @@ impl fmt::Display for SigningError {
             Self::PreviousOutputScriptMismatch { index } => write!(
                 f,
                 "wallet public key does not control previous output at input {}",
+                index,
+            ),
+
+            Self::PublicKeyMismatch { index } => write!(
+                f,
+                "stored public key does not match EventReceipt signing key at input {}",
                 index,
             ),
 
@@ -107,10 +125,25 @@ impl Error for SigningError {}
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct BitcoinInput {
+    /// Transaction outpoint being spent.
     pub previous_output: OutPoint,
+
+    /// Value of the actual previous transaction output, in satoshis.
     pub value: u64,
+
+    /// Actual scriptPubKey locking the previous transaction output.
+    pub previous_output_scriptpubkey: ScriptBuf,
+
+    /// Public key assigned to this input.
+    pub public_key: PublicKey,
+
+    /// ScriptSig for the spending input.
     pub script_sig: ScriptBuf,
+
+    /// Final witness for native SegWit spending.
     pub witness: Witness,
+
+    /// Input sequence.
     pub sequence: Sequence,
 }
 
@@ -141,6 +174,20 @@ impl BitcoinInput {
     }
 
     #[inline(always)]
+    fn previous_output_script_mass(&self) -> u128 {
+        self.byte_mass(
+            self.previous_output_scriptpubkey.as_bytes(),
+        )
+    }
+
+    #[inline(always)]
+    fn public_key_mass(&self) -> u128 {
+        self.byte_mass(
+            &self.public_key.to_bytes(),
+        )
+    }
+
+    #[inline(always)]
     fn witness_mass(&self) -> u128 {
         self.witness.iter().fold(0u128, |mass, item| {
             mass.saturating_add(self.byte_mass(item))
@@ -151,6 +198,8 @@ impl BitcoinInput {
     fn payload_mass(&self) -> u128 {
         self.previous_output_mass()
             .saturating_add(u128::from(self.value))
+            .saturating_add(self.previous_output_script_mass())
+            .saturating_add(self.public_key_mass())
             .saturating_add(
                 self.byte_mass(self.script_sig.as_bytes()),
             )
@@ -184,8 +233,26 @@ impl BitcoinInput {
         );
 
         depth.insert(
-            "script_sig",
+            "previous_output_scriptpubkey",
             position.saturating_add(2),
+            manifold.retain(
+                self.previous_output_script_mass(),
+                manifold.dimension(),
+            ),
+        );
+
+        depth.insert(
+            "public_key",
+            position.saturating_add(3),
+            manifold.retain(
+                self.public_key_mass(),
+                manifold.dimension(),
+            ),
+        );
+
+        depth.insert(
+            "script_sig",
+            position.saturating_add(4),
             manifold.retain(
                 self.byte_mass(self.script_sig.as_bytes()),
                 manifold.dimension(),
@@ -194,7 +261,7 @@ impl BitcoinInput {
 
         depth.insert(
             "witness",
-            position.saturating_add(3),
+            position.saturating_add(5),
             manifold.retain(
                 self.witness_mass(),
                 manifold.dimension(),
@@ -208,6 +275,8 @@ impl BitcoinInput {
         manifold: &QuantPerm,
         previous_output: OutPoint,
         value: u64,
+        previous_output_scriptpubkey: ScriptBuf,
+        public_key: PublicKey,
         script_sig: ScriptBuf,
         witness: Witness,
         sequence: Sequence,
@@ -215,6 +284,8 @@ impl BitcoinInput {
         let input = Self {
             previous_output,
             value,
+            previous_output_scriptpubkey,
+            public_key,
             script_sig,
             witness,
             sequence,
@@ -227,11 +298,12 @@ impl BitcoinInput {
 
     /// Sign a native SegWit P2WPKH input using an authoritative QP event receipt.
     ///
-    /// The event receipt supplies:
+    /// The EventReceipt supplies:
     /// - The post-transition QuantPerm manifold.
     /// - The QTM coordinate used as the signing private key.
     ///
-    /// The previous-output script and value must come from the actual UTXO.
+    /// The previous-output script, public key, and value must describe
+    /// the actual UTXO being spent.
     #[inline]
     pub fn sign_with_event(
         &mut self,
@@ -279,6 +351,14 @@ impl BitcoinInput {
             );
         }
 
+        if output_value != self.value {
+            return Err(
+                SigningError::PreviousOutputValueMismatch {
+                    index: input_index,
+                },
+            );
+        }
+
         let secret_key =
             SecretKey::from_slice(&private_key).map_err(
                 |error| {
@@ -296,8 +376,21 @@ impl BitcoinInput {
                 &secret_key,
             );
 
-        let public_key = PublicKey::new(secp_public_key);
-        let public_key_bytes = public_key.to_bytes();
+        let derived_public_key =
+            PublicKey::new(secp_public_key);
+
+        let public_key_bytes =
+            derived_public_key.to_bytes();
+
+        // The collector's assigned public key must match
+        // the key derived from the authoritative EventReceipt.
+        if self.public_key != derived_public_key {
+            return Err(
+                SigningError::PublicKeyMismatch {
+                    index: input_index,
+                },
+            );
+        }
 
         let pubkey_hash =
             bitcoin::WPubkeyHash::hash(&public_key_bytes);
@@ -305,7 +398,10 @@ impl BitcoinInput {
         let expected_script =
             ScriptBuf::new_p2wpkh(&pubkey_hash);
 
-        if output_script != &expected_script {
+        // Verify the actual previous-output locking script.
+        if self.previous_output_scriptpubkey != expected_script
+            || output_script != &self.previous_output_scriptpubkey
+        {
             return Err(
                 SigningError::PreviousOutputScriptMismatch {
                     index: input_index,
@@ -336,7 +432,9 @@ impl BitcoinInput {
         let sequences: Vec<u32> = transaction
             .input
             .iter()
-            .map(|input| input.sequence.to_consensus_u32())
+            .map(|input| {
+                input.sequence.to_consensus_u32()
+            })
             .collect();
 
         let outputs: Vec<(i64, &[u8])> = transaction
@@ -350,7 +448,8 @@ impl BitcoinInput {
             })
             .collect();
 
-        let pubkey_hash_bytes = pubkey_hash.to_byte_array();
+        let pubkey_hash_bytes =
+            pubkey_hash.to_byte_array();
 
         let sighash = p2wpkh_sighash(
             transaction.version.0,
@@ -358,7 +457,7 @@ impl BitcoinInput {
             &sequences,
             input_index,
             &pubkey_hash_bytes,
-            output_value as i64,
+            self.value as i64,
             &outputs,
             transaction.lock_time.to_consensus_u32(),
             SIGHASH_ALL,
@@ -394,7 +493,7 @@ impl BitcoinInput {
 
         Ok(retained)
     }
-} // Closes impl BitcoinInput.
+}
 
 impl PayloadComponent for BitcoinInput {
     #[inline(always)]
