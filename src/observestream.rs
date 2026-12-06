@@ -12,25 +12,7 @@ use std::{
 };
 
 use bitcoin::Txid;
-
 use futures_util::{SinkExt, StreamExt};
-use qp_hd::{
-    commands::{
-    load_budget,
-    load_wirepackets,
-    persist_input,
-    persist_outputs,
-    persist_wirepackets,
-    persist_psbt,
-    substrate_root,
-    wirepackets_file_path,
-    wirepackets_path,
-},
-    pathsregistry::CoinType,
-};
-
-use qp_hd::qp44::Flow;
-
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -40,18 +22,39 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
+use qp_hd::{
+    commands::{
+        load_budget,
+        load_wirepackets,
+        persist_input,
+        persist_outputs,
+        persist_psbt,
+        persist_wirepackets,
+        substrate_root,
+        wirepackets_file_path,
+        wirepackets_path,
+    },
+    pathsregistry::CoinType,
+    qp44::Flow,
+};
+
 use crate::{
-broadcast::{
-    FinalizedSettlement,
-    WirePacket,
-},
+    broadcast::{
+        FinalizedSettlement,
+        WirePacket,
+    },
     observebitcointransaction::ObservedBitcoinTransaction,
-    settlement::SettlementError,
+    settlement::{
+        ConfirmationReport,
+        SettlementError,
+    },
+    sharedtypes::AuthorizationState,
     BitcoinObservationPipeline,
     CapturedFlow,
 };
 
 pub type Blockchain = CoinType;
+
 pub type ObservationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type PipelineOutcome = Result<
@@ -438,6 +441,7 @@ pub async fn refresh(
     substrate: &str,
     observed: ObservedBitcoinTransaction,
     flow: CapturedFlow,
+    authorization_states: &[AuthorizationState],
 ) -> PipelineOutcome {
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
@@ -486,9 +490,15 @@ pub async fn refresh(
     let Some((
         finalized,
         payload,
-        retained_mass,
+        total_value_sat,
         commitment,
-    )) = pipeline.process(substrate, observed, flow)?
+        confirmations,
+    )) = pipeline.process(
+        substrate,
+        observed,
+        flow,
+        authorization_states,
+    )?
     else {
         return Ok(None);
     };
@@ -497,14 +507,13 @@ pub async fn refresh(
     let txid = tx.compute_txid();
     let commitment_hex = hex::encode(commitment);
 
-    // A finalized local transaction has not necessarily been broadcast
-    // or confirmed. Start with an explicit pending report.
-    let confirmations = ConfirmationReport::pending(txid);
-
     println!(
-        "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} commitment={commitment_hex} confirmations=0 finality=Pending",
+        "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} total_value_sat={} commitment={commitment_hex} confirmations={} finality={:?}",
         tx.input.len(),
         tx.output.len(),
+        total_value_sat,
+        confirmations.confirmations,
+        confirmations.finality,
     );
 
     // -------------------------------------------------------------
