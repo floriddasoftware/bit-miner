@@ -1,3 +1,4 @@
+
 use bitcoin::{
     Amount,
     ScriptBuf,
@@ -5,7 +6,11 @@ use bitcoin::{
     Txid,
 };
 
-use qtm_graph::graph::frame::Direction;
+use qp_hd::qp44::QP44Event;
+use qtm_graph::graph::{
+    frame::Direction,
+    scale::Scale,
+};
 
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
@@ -182,19 +187,24 @@ impl ObservedBitcoinTransaction {
         })
     }
 
+    /// Construct a transaction using the Heritage owned by the receipt.
+    ///
+    /// Direction is constructed internally. The caller does not need
+    /// to create or pass a second owner of the same Heritage.
+    ///
+    /// EventReceipt is consumed because Direction::from_heritage()
+    /// requires ownership of Heritage, which is deliberately non-Clone.
     #[inline(always)]
     pub fn new_transaction(
-        event_receipt: &EventReceipt,
+        event_receipt: EventReceipt,
         inputs: Vec<BitcoinInput>,
         source: BitcoinObservationSource,
-        direction: &Direction,
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload)> {
         Self::new_transact(
             event_receipt,
             inputs,
             source,
-            direction,
             submission,
         )
     }
@@ -202,22 +212,22 @@ impl ObservedBitcoinTransaction {
     /// Construct, sign, and validate a Bitcoin transaction.
     ///
     /// Sequence:
-    /// 1. Construct outputs.
-    /// 2. Build the exact unsigned transaction.
-    /// 3. Sign each input against its actual previous-output value
-    ///    and script using the EventReceipt.
-    /// 4. Install each resulting signature witness.
-    /// 5. Validate the signed transaction and fee accounting.
-    /// 6. Return the signed transaction and synchronized payload.
+    /// 1. Consume EventReceipt and construct Direction from its Heritage.
+    /// 2. Construct outputs using that Direction's state.
+    /// 3. Build the exact unsigned transaction and payload.
+    /// 4. Return Heritage from Direction into the signing receipt.
+    /// 5. Sign each input against its actual previous-output value
+    ///    and script using the reconstructed EventReceipt.
+    /// 6. Install each resulting signature witness.
+    /// 7. Validate the signed transaction and fee accounting.
     ///
-    /// No transaction is considered finalized by this method until
-    /// every input has been signed and validated.
+    /// No transaction is returned until every input has been signed
+    /// and the resulting transaction has passed validation.
     #[inline]
     pub fn new_transact(
-        event_receipt: &EventReceipt,
+        event_receipt: EventReceipt,
         inputs: Vec<BitcoinInput>,
         source: BitcoinObservationSource,
-        direction: &Direction,
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload)> {
         if inputs.is_empty() {
@@ -230,8 +240,31 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        let manifold = &event_receipt.event.heritage.state;
-        let coordinate = event_receipt.event.qtm.coordinate;
+        // ---------------------------------------------------------
+        // 0. Transfer the receipt's authentic Heritage into Direction.
+        // ---------------------------------------------------------
+
+        let EventReceipt {
+            event,
+            state,
+            locked,
+            script_pubkey,
+        } = event_receipt;
+
+        let QP44Event {
+            heritage,
+            qtm,
+            depth,
+        } = event;
+
+        let coordinate = qtm.coordinate;
+
+        // Direction is the sole owner of Heritage during materialization.
+        let direction =
+            Direction::from_heritage(heritage, Scale::Global);
+
+        let manifold = &direction.heritage().state;
+        let transition_delta = direction.heritage().transition.delta;
 
         // ---------------------------------------------------------
         // 1. Construct outputs.
@@ -300,7 +333,7 @@ impl ObservedBitcoinTransaction {
         }
 
         // ---------------------------------------------------------
-        // 2. Build the payload and exact unsigned transaction.
+        // 2. Build payload and exact unsigned transaction.
         // ---------------------------------------------------------
 
         let mut payload = BitcoinPayload::new(
@@ -308,11 +341,8 @@ impl ObservedBitcoinTransaction {
             outputs,
         );
 
-        let heritage = direction.heritage();
-        let transition_delta = heritage.transition.delta;
-
         let replay_mass = u64::try_from(
-            payload.replay_mass(&heritage.state),
+            payload.replay_mass(&direction.heritage().state),
         )
         .map_err(|error| {
             std::io::Error::new(
@@ -412,7 +442,25 @@ impl ObservedBitcoinTransaction {
         );
 
         // ---------------------------------------------------------
-        // 3. Sign every input using the EventReceipt.
+        // 3. Return the same Heritage from Direction to the receipt.
+        //
+        // Direction has completed its materialization role. Its
+        // authentic Heritage is transferred, not cloned or recreated.
+        // ---------------------------------------------------------
+
+        let signing_receipt = EventReceipt {
+            event: QP44Event {
+                heritage: direction.into_heritage(),
+                qtm,
+                depth,
+            },
+            state,
+            locked,
+            script_pubkey,
+        };
+
+        // ---------------------------------------------------------
+        // 4. Sign every input using the reconstructed EventReceipt.
         // ---------------------------------------------------------
 
         for (index, input) in payload.inputs.iter_mut().enumerate() {
@@ -425,7 +473,7 @@ impl ObservedBitcoinTransaction {
 
             input
                 .sign_with_event(
-                    event_receipt,
+                    &signing_receipt,
                     &transaction,
                     index,
                     previous_output_value,
@@ -443,7 +491,7 @@ impl ObservedBitcoinTransaction {
                 })?;
 
             // -----------------------------------------------------
-            // 4. Install the signature witness into the transaction.
+            // 5. Install the signature witness into the transaction.
             // -----------------------------------------------------
 
             let transaction_input =
@@ -471,7 +519,7 @@ impl ObservedBitcoinTransaction {
         }
 
         // ---------------------------------------------------------
-        // 5. Validate the completed signed transaction.
+        // 6. Validate the completed signed transaction.
         // ---------------------------------------------------------
 
         if transaction.input.len() != payload.inputs.len() {
@@ -566,7 +614,10 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // Recompute value accounting from the final transaction.
+        // ---------------------------------------------------------
+        // 7. Recompute value accounting from the final transaction.
+        // ---------------------------------------------------------
+
         let final_output_value = transaction
             .output
             .iter()
@@ -602,10 +653,11 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // Refresh the payload mass after signature witnesses have
-        // been installed.
+        // Refresh payload mass after signature witnesses have been installed.
         let final_replay_mass = u64::try_from(
-            payload.replay_mass(&heritage.state),
+            payload.replay_mass(
+                &signing_receipt.event.heritage.state,
+            ),
         )
         .map_err(|error| {
             std::io::Error::new(
@@ -629,7 +681,7 @@ impl ObservedBitcoinTransaction {
         );
 
         // ---------------------------------------------------------
-        // 6. Return only the validated signed transaction.
+        // 8. Return only the validated signed transaction.
         // ---------------------------------------------------------
 
         let observed = Self {
@@ -639,7 +691,7 @@ impl ObservedBitcoinTransaction {
             coinbase: Self::is_coinbase(&transaction),
             transaction,
             fee: Some(final_fee),
-            weight: Some(replay_mass),
+            weight: Some(final_replay_mass),
             depends: None,
             template_index: Some(submission),
             transition_delta: Some(transition_delta),
