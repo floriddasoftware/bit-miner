@@ -114,6 +114,14 @@ impl FinalizedSettlement {
     }
 }
 
+pub fn encode_finalized(
+    finalized: &FinalizedSettlement,
+) -> Result<Vec<u8>, SettlementError>;
+
+pub fn decode_finalized(
+    bytes: &[u8],
+) -> Result<FinalizedSettlement, SettlementError>;
+
 // -----------------------------------------------------------------------------
 // Broadcast driver
 // -----------------------------------------------------------------------------
