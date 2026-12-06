@@ -121,7 +121,6 @@ impl ObservedBitcoinTransaction {
             })?;
 
         // Compare the complete transaction, including witness data.
-        // Comparing txids alone would not detect a different witness.
         let supplied_bytes =
             bitcoin::consensus::encode::serialize(&transaction);
 
@@ -187,40 +186,43 @@ impl ObservedBitcoinTransaction {
         })
     }
 
-    /// Construct a transaction using the Heritage owned by the receipt.
+    /// Construct a transaction using the receipt-owned Heritage.
     ///
-    /// Direction is constructed internally. The caller does not provide
-    /// or separately own a Direction.
+    /// The collector supplies the already-assigned consolidation output.
+    /// This function never assigns or replaces its destination script.
     #[inline(always)]
     pub fn new_transaction(
         event_receipt: EventReceipt,
         inputs: Vec<BitcoinInput>,
+        outputs: Vec<BitcoinOutput>,
         source: BitcoinObservationSource,
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload, EventReceipt)> {
         Self::new_transact(
             event_receipt,
             inputs,
+            outputs,
             source,
             submission,
         )
     }
 
-    /// Construct, sign, and validate a Bitcoin transaction.
+    /// Construct, sign, and validate a Bitcoin consolidation transaction.
     ///
     /// Ownership sequence:
-    /// 1. Consume EventReceipt and move its Heritage into Direction.
-    /// 2. Use that Direction to materialize the transaction outputs.
-    /// 3. Recover the same Heritage from Direction into a signing receipt.
-    /// 4. Sign each input against its actual previous-output value and script.
-    /// 5. Install and validate each resulting signature witness.
-    /// 6. Return the signed transaction, payload, and signing receipt.
+    /// 1. Move the receipt's Heritage into Direction.
+    /// 2. Consume the collector-assigned destination output unchanged.
+    /// 3. Construct the unsigned transaction.
+    /// 4. Recover the same Heritage into the signing receipt.
+    /// 5. Sign every input against its actual previous-output script.
+    /// 6. Install and validate every signature witness.
     ///
     /// No Heritage or Direction is cloned.
     #[inline]
     pub fn new_transact(
         event_receipt: EventReceipt,
         inputs: Vec<BitcoinInput>,
+        outputs: Vec<BitcoinOutput>,
         source: BitcoinObservationSource,
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload, EventReceipt)> {
@@ -235,7 +237,64 @@ impl ObservedBitcoinTransaction {
         }
 
         // ---------------------------------------------------------
-        // 0. Transfer the receipt's authentic Heritage into Direction.
+        // 0. Validate the collector's assigned consolidation output.
+        // ---------------------------------------------------------
+
+        if outputs.len() != 1 {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Consolidation requires exactly one assigned destination output; received {}",
+                        outputs.len(),
+                    ),
+                )
+                .into(),
+            );
+        }
+
+        let destination = outputs.first().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Consolidation destination output is missing",
+            )
+        })?;
+
+        if destination.vout != 0 {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Single consolidation output must use vout 0; received {}",
+                        destination.vout,
+                    ),
+                )
+                .into(),
+            );
+        }
+
+        if destination.value == 0 {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Consolidation destination value must be greater than zero",
+                )
+                .into(),
+            );
+        }
+
+        if destination.script_pubkey.is_empty() {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Collector supplied an unassigned destination scriptPubKey",
+                )
+                .into(),
+            );
+        }
+
+        // ---------------------------------------------------------
+        // 1. Transfer the receipt's authentic Heritage into Direction.
         // ---------------------------------------------------------
 
         let EventReceipt {
@@ -251,84 +310,11 @@ impl ObservedBitcoinTransaction {
             depth,
         } = event;
 
-        let coordinate = qtm.coordinate;
-
-        // This is the sole Direction created for this transaction.
         let direction =
             Direction::from_heritage(heritage, Scale::Global);
 
-        let manifold = &direction.heritage().state;
-
-        // ---------------------------------------------------------
-        // 1. Construct outputs using the owned Direction's Heritage.
-        // ---------------------------------------------------------
-
-        let mut outputs = Vec::with_capacity(inputs.len());
-        let mut total_fee = 0u64;
-
-        for (position, input) in inputs.iter().enumerate() {
-            let vout = u32::try_from(position).map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Output position exceeds supported vout range: {error}"
-                    ),
-                )
-            })?;
-
-            let fee = BitcoinPayload::replay_sat(input.value);
-
-            let output_value =
-                input.value.checked_sub(fee).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Input {} value ({} sat) is less than replay fee ({} sat)",
-                            position,
-                            input.value,
-                            fee,
-                        ),
-                    )
-                })?;
-
-            total_fee =
-                total_fee.checked_add(fee).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Total replay fee overflow",
-                    )
-                })?;
-
-            let (mut output, _) = BitcoinOutput::new(
-                manifold,
-                vout,
-                output_value,
-                ScriptBuf::new(),
-            );
-
-            let retained = output.assign(
-                manifold,
-                coordinate,
-            )?;
-
-            eprintln!(
-                "[bitcoin-output-assigned] input={} vout={} input_value_sat={} fee_sat={} output_value_sat={} retained_mass={} script_bytes={}",
-                position,
-                output.vout,
-                input.value,
-                fee,
-                output.value,
-                retained.mass,
-                output.script_pubkey.len(),
-            );
-
-            outputs.push(output);
-        }
-
-        // ---------------------------------------------------------
-        // 2. Build the payload and exact unsigned transaction.
-        // ---------------------------------------------------------
-
+        // The collector has already assigned the output.
+        // No output assignment occurs after this point.
         let mut payload = BitcoinPayload::new(
             inputs,
             outputs,
@@ -336,6 +322,10 @@ impl ObservedBitcoinTransaction {
 
         let heritage = direction.heritage();
         let transition_delta = heritage.transition.delta;
+
+        // ---------------------------------------------------------
+        // 2. Calculate payload replay mass.
+        // ---------------------------------------------------------
 
         let replay_mass = u64::try_from(
             payload.replay_mass(&heritage.state),
@@ -349,6 +339,10 @@ impl ObservedBitcoinTransaction {
             )
         })?;
 
+        // ---------------------------------------------------------
+        // 3. Construct unsigned transaction inputs.
+        // ---------------------------------------------------------
+
         let transaction_inputs = payload
             .inputs
             .iter()
@@ -359,6 +353,10 @@ impl ObservedBitcoinTransaction {
                 witness: bitcoin::Witness::new(),
             })
             .collect::<Vec<_>>();
+
+        // ---------------------------------------------------------
+        // 4. Consume the collector's exact output values and scripts.
+        // ---------------------------------------------------------
 
         let transaction_outputs = payload
             .outputs
@@ -402,13 +400,30 @@ impl ObservedBitcoinTransaction {
                 )
             })?;
 
-        if actual_fee != total_fee {
+        // Reproduce the collector's existing replay-fee accounting.
+        // The collector computes this per selected input.
+        let expected_fee = payload
+            .inputs
+            .iter()
+            .try_fold(0u64, |total, input| {
+                total.checked_add(
+                    BitcoinPayload::replay_sat(input.value),
+                )
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Aggregate replay fee overflow",
+                )
+            })?;
+
+        if actual_fee != expected_fee {
             return Err(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "Materialized fee mismatch: expected={} sat actual={} sat",
-                        total_fee,
+                        "Consolidation fee mismatch: expected={} sat actual={} sat",
+                        expected_fee,
                         actual_fee,
                     ),
                 )
@@ -423,26 +438,25 @@ impl ObservedBitcoinTransaction {
             output: transaction_outputs,
         };
 
-        // Retain the unsigned txid. Witness installation must not
-        // change the txid because witness data is excluded from txid.
         let unsigned_txid = transaction.compute_txid();
 
         eprintln!(
-            "[bitcoin-unsigned] txid={} inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={}",
+            "[bitcoin-unsigned] txid={} inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={} destination_script={}",
             unsigned_txid,
             transaction.input.len(),
             transaction.output.len(),
             input_value,
             output_value,
             actual_fee,
+            hex::encode(
+                transaction.output[0].script_pubkey.as_bytes()
+            ),
         );
 
         // ---------------------------------------------------------
-        // 3. Recover the same Heritage into the signing receipt.
+        // 5. Recover the same Heritage into the signing receipt.
         // ---------------------------------------------------------
 
-        // Direction is consumed here. Its authentic Heritage is moved
-        // back into the receipt; no second Heritage is constructed.
         let signing_receipt = EventReceipt {
             event: QP44Event {
                 heritage: direction.into_heritage(),
@@ -455,14 +469,14 @@ impl ObservedBitcoinTransaction {
         };
 
         // ---------------------------------------------------------
-        // 4. Sign every input using the reconstructed EventReceipt.
+        // 6. Sign every input against its actual previous output.
         // ---------------------------------------------------------
 
         for (index, input) in payload.inputs.iter_mut().enumerate() {
             let previous_output_value = input.value;
 
-            // Preserve the actual locking script from the observed
-            // previous transaction output.
+            // This is the original locking script of the UTXO being
+            // spent, not the newly assigned consolidation destination.
             let previous_output_script =
                 input.previous_output_scriptpubkey.clone();
 
@@ -485,10 +499,6 @@ impl ObservedBitcoinTransaction {
                     )
                 })?;
 
-            // -----------------------------------------------------
-            // 5. Install the signature witness into the transaction.
-            // -----------------------------------------------------
-
             let transaction_input =
                 transaction.input.get_mut(index).ok_or_else(|| {
                     std::io::Error::new(
@@ -500,8 +510,11 @@ impl ObservedBitcoinTransaction {
                     )
                 })?;
 
-            transaction_input.script_sig = input.script_sig.clone();
-            transaction_input.witness = input.witness.clone();
+            transaction_input.script_sig =
+                input.script_sig.clone();
+
+            transaction_input.witness =
+                input.witness.clone();
 
             eprintln!(
                 "[bitcoin-input-signed] index={} outpoint={} value_sat={} witness_items={} witness_bytes={}",
@@ -514,7 +527,7 @@ impl ObservedBitcoinTransaction {
         }
 
         // ---------------------------------------------------------
-        // 6. Validate the completed signed transaction.
+        // 7. Validate the completed signed transaction.
         // ---------------------------------------------------------
 
         if transaction.input.len() != payload.inputs.len() {
@@ -522,6 +535,34 @@ impl ObservedBitcoinTransaction {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "Signed transaction input count does not match payload",
+                )
+                .into(),
+            );
+        }
+
+        if transaction.output.len() != 1 {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Consolidation transaction must contain exactly one output",
+                )
+                .into(),
+            );
+        }
+
+        // Verify that the transaction retained the exact collector-
+        // assigned destination output.
+        let assigned_output = &payload.outputs[0];
+        let materialized_output = &transaction.output[0];
+
+        if materialized_output.value.to_sat() != assigned_output.value
+            || materialized_output.script_pubkey
+                != assigned_output.script_pubkey
+        {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Materialized destination differs from collector-assigned output",
                 )
                 .into(),
             );
@@ -568,7 +609,8 @@ impl ObservedBitcoinTransaction {
 
             if witness_items.len() != 2
                 || witness_items[0].len() < 2
-                || witness_items[1] != payload_input.public_key.to_bytes()
+                || witness_items[1]
+                    != payload_input.public_key.to_bytes()
             {
                 return Err(
                     std::io::Error::new(
@@ -596,7 +638,7 @@ impl ObservedBitcoinTransaction {
             }
         }
 
-        // Witness data must not alter the non-witness transaction ID.
+        // Witness installation must not alter the non-witness txid.
         let signed_txid = transaction.compute_txid();
 
         if signed_txid != unsigned_txid {
@@ -609,7 +651,10 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // Recompute value accounting from the final transaction.
+        // ---------------------------------------------------------
+        // 8. Recompute final transaction value accounting.
+        // ---------------------------------------------------------
+
         let final_output_value = transaction
             .output
             .iter()
@@ -631,13 +676,13 @@ impl ObservedBitcoinTransaction {
                 )
             })?;
 
-        if final_fee != actual_fee || final_fee != total_fee {
+        if final_fee != actual_fee || final_fee != expected_fee {
             return Err(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
                         "Final signed transaction fee mismatch: expected={} actual={}",
-                        total_fee,
+                        expected_fee,
                         final_fee,
                     ),
                 )
@@ -645,7 +690,6 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // Refresh payload mass after signature witnesses are installed.
         let final_replay_mass = u64::try_from(
             payload.replay_mass(
                 &signing_receipt.event.heritage.state,
@@ -674,7 +718,7 @@ impl ObservedBitcoinTransaction {
         );
 
         // ---------------------------------------------------------
-        // 7. Return the validated transaction, payload, and receipt.
+        // 9. Return the validated transaction and signing receipt.
         // ---------------------------------------------------------
 
         let observed = Self {
@@ -700,6 +744,10 @@ impl ObservedBitcoinTransaction {
             submission,
         );
 
-        Ok((observed, payload, signing_receipt))
+        Ok((
+            observed,
+            payload,
+            signing_receipt,
+        ))
     }
 }
