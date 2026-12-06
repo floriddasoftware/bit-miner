@@ -6,7 +6,6 @@ use bitcoin::{
 };
 
 use qtm_graph::graph::frame::Depth;
-use quantom_value::QuantPerm;
 
 use crate::{
     bit_block::derive_public_key,
