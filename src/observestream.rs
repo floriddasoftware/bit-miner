@@ -16,19 +16,20 @@ use bitcoin::Txid;
 use futures_util::{SinkExt, StreamExt};
 use qp_hd::{
     commands::{
-    load_budget,
-    load_wirepackets,
-    persist_input,
-    persist_outputs,
-    persist_wirepackets,
-    persist_psbt,
-    substrate_root,
-    wirepackets_file_path,
-    wirepackets_path,
-    persist_transaction,
-},
+        load_budget,
+        load_wirepackets,
+        persist_finalized,
+        persist_input,
+        persist_outputs,
+        persist_wirepackets,
+        persist_psbt,
+        substrate_root,
+        wirepackets_file_path,
+        wirepackets_path,
+    },
     pathsregistry::CoinType,
 };
+
 use qp_hd::qp44::Flow;
 
 use serde_json::Value;
@@ -41,7 +42,11 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    broadcast::{FinalizedSettlement, WirePacket},
+broadcast::{
+    encode_finalized,
+    FinalizedSettlement,
+    WirePacket,
+},
     observebitcointransaction::ObservedBitcoinTransaction,
     settlement::SettlementError,
     BitcoinObservationPipeline,
