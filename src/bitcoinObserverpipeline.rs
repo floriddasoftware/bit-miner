@@ -22,7 +22,11 @@ use crate::{
     qpeventreceipt::EventReceipt,
     qpoutputsbitcoininput::BitcoinInput,
     render::RenderState,
-    settlement::{SettlementEngine, SettlementError},
+    settlement::{
+        ConfirmationReport,
+        SettlementEngine,
+        SettlementError,
+    },
     sharedtypes::{
         AuthorizationState,
         SettlementState,
@@ -113,6 +117,9 @@ impl BitcoinObservationPipeline {
     /// The receive EventReceipt is created before collection so that
     /// the collector can verify the actual previous-output scripts
     /// against the authoritative QTM signing key.
+    ///
+    /// Returns the materialized settlement, payload, collected value,
+    /// QTM commitment, and current Bitcoin confirmation report.
     pub fn process(
         &mut self,
         substrate: &str,
@@ -120,7 +127,13 @@ impl BitcoinObservationPipeline {
         flow: CapturedFlow,
         authorization_states: &[AuthorizationState],
     ) -> Result<
-        Option<(FinalizedSettlement, BitcoinPayload, u128, [u8; 32])>,
+        Option<(
+            FinalizedSettlement,
+            BitcoinPayload,
+            u128,
+            [u8; 32],
+            ConfirmationReport,
+        )>,
         SettlementError,
     > {
         if !self.chain.active {
@@ -217,7 +230,6 @@ impl BitcoinObservationPipeline {
             structural_value: direction.event.structural_value(),
         };
 
-        // Collection depth is attached after the receipt is created.
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
@@ -254,15 +266,19 @@ impl BitcoinObservationPipeline {
         // Settlement materialization and persistence.
         // ---------------------------------------------------------
 
-        let Some((finalized, payload, total_value_sat)) =
-            self.advance_materialize(
-                substrate,
-                bitcoin_inputs,
-                total_value_sat,
-                event_receipt,
-                observed,
-                submission_index,
-            )?
+        let Some((
+            finalized,
+            payload,
+            total_value_sat,
+            confirmations,
+        )) = self.advance_materialize(
+            substrate,
+            bitcoin_inputs,
+            total_value_sat,
+            event_receipt,
+            observed,
+            submission_index,
+        )?
         else {
             return Ok(None);
         };
@@ -272,6 +288,7 @@ impl BitcoinObservationPipeline {
             payload,
             total_value_sat,
             commitment,
+            confirmations,
         )))
     }
 
@@ -307,7 +324,12 @@ impl BitcoinObservationPipeline {
         observed: ObservedBitcoinTransaction,
         submission: usize,
     ) -> Result<
-        Option<(FinalizedSettlement, BitcoinPayload, u128)>,
+        Option<(
+            FinalizedSettlement,
+            BitcoinPayload,
+            u128,
+            ConfirmationReport,
+        )>,
         SettlementError,
     > {
         if !self.chain.active {
@@ -323,18 +345,21 @@ impl BitcoinObservationPipeline {
         // ---------------------------------------------------------
         // Materialize using the actual collected inputs.
         //
-        // Do not install derive_p2wpkh_witness() here.
-        // That helper produces an unsigned witness template, not
-        // a valid transaction signature.
+        // Signing must happen against the actual previous outputs.
+        // Do not install derive_p2wpkh_witness() here: that helper
+        // produces an unsigned witness template, not a signature.
         // ---------------------------------------------------------
 
-        let (finalized, payload) =
-            SettlementEngine::new(substrate).process(
-                event_receipt,
-                bitcoin_inputs,
-                observed,
-                submission,
-            )?;
+        let (
+            finalized,
+            payload,
+            confirmations,
+        ) = SettlementEngine::new(substrate).process(
+            event_receipt,
+            bitcoin_inputs,
+            observed,
+            submission,
+        )?;
 
         // ---------------------------------------------------------
         // Validate finalized receipt.
@@ -361,7 +386,7 @@ impl BitcoinObservationPipeline {
         )?;
 
         println!(
-            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} total_value_sat={} txid={}",
+            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} total_value_sat={} txid={} confirmations={}",
             substrate,
             self.activation,
             self.network,
@@ -369,12 +394,14 @@ impl BitcoinObservationPipeline {
             payload.input_count(),
             total_value_sat,
             finalized.txid(),
+            confirmations.confirmations,
         );
 
         Ok(Some((
             finalized,
             payload,
             total_value_sat,
+            confirmations,
         )))
     }
 }
