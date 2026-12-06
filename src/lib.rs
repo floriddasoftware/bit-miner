@@ -15,6 +15,9 @@ pub mod bitcoinpayload;
 pub mod observestream;
 
 
+#[path = "spend.rs"]
+pub mod spend;
+
 #[path = "bitcoinoutputqpinput.rs"]
 pub mod bitcoinoutputqpinput;
 
