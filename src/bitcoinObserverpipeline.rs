@@ -13,6 +13,7 @@ use qtm_graph::graph::{
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
+    bitcoinreceipt::SettlementReceipt,
     bitcoinutxocollector::BitcoinUTXOCollector,
     broadcast::{
         ElectrumBroadcastService,
@@ -119,8 +120,8 @@ impl BitcoinObservationPipeline {
     /// The collector preserves actual previous-output scripts and
     /// prepares one assigned consolidation destination output.
     ///
-    /// Returns the materialized settlement, payload, aggregate input
-    /// value, QTM commitment, and current Bitcoin confirmation report.
+    /// Returns the signed and relayed settlement, payload, aggregate
+    /// input value, QTM commitment, and initial confirmation report.
     pub fn process(
         &mut self,
         substrate: &str,
@@ -265,7 +266,7 @@ impl BitcoinObservationPipeline {
         event_receipt.event.depth = depth;
 
         // ---------------------------------------------------------
-        // 5. Materialize and persist the settlement.
+        // 5. Materialize, sign, and relay the settlement.
         // ---------------------------------------------------------
 
         let Some((
@@ -357,8 +358,6 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        // Copy the scalar before moving bitcoin_outputs into settlement.
-        // This avoids keeping a borrow alive across the move.
         let destination_value_sat = bitcoin_outputs[0].value;
 
         if bitcoin_outputs[0].script_pubkey.is_empty() {
@@ -368,27 +367,214 @@ impl BitcoinObservationPipeline {
         }
 
         // ---------------------------------------------------------
-        // Materialize using the collector's actual inputs and
-        // preassigned consolidation output.
+        // 1. Materialize the unsigned transaction.
         //
-        // Signing validates each actual previous-output script.
-        // The destination output is not reassigned in new_transact.
+        // This preserves the collector's inputs and destination.
+        // No output signing or destination reassignment occurs.
         // ---------------------------------------------------------
 
+        let source = observed.source.clone();
+
         let (
-            finalized,
-            payload,
-            confirmations,
-        ) = SettlementEngine::new(substrate).process(
+            mut materialized,
+            mut payload,
+            signing_receipt,
+        ) = ObservedBitcoinTransaction::new_transact(
             event_receipt,
             bitcoin_inputs,
             bitcoin_outputs,
-            observed,
+            source.clone(),
             submission,
-        )?;
+        )
+        .map_err(|error| {
+            SettlementError::Backend(format!(
+                "Bitcoin transaction materialization failed: {}",
+                error,
+            ))
+        })?;
 
         // ---------------------------------------------------------
-        // Validate finalized receipt.
+        // 2. Sign every spending input and install its witness.
+        //
+        // The EventReceipt supplies the authoritative post-receive
+        // QTM coordinate and Heritage state.
+        //
+        // BitcoinInput::sign_with_event validates:
+        // - The transaction outpoint.
+        // - The previous-output value.
+        // - The assigned public key.
+        // - The actual previous-output P2WPKH script.
+        //
+        // It then creates the BIP143 SIGHASH_ALL witness.
+        // ---------------------------------------------------------
+
+        if materialized.transaction.input.len() != payload.inputs.len() {
+            return Err(SettlementError::Backend(format!(
+                "transaction input count {} differs from payload input count {}",
+                materialized.transaction.input.len(),
+                payload.inputs.len(),
+            )));
+        }
+
+        for (input_index, input) in
+            payload.inputs.iter_mut().enumerate()
+        {
+            let previous_output_value = input.value;
+            let previous_output_script =
+                input.previous_output_scriptpubkey.clone();
+
+            input
+                .sign_with_event(
+                    &signing_receipt,
+                    &materialized.transaction,
+                    input_index,
+                    previous_output_value,
+                    &previous_output_script,
+                )
+                .map_err(|error| {
+                    SettlementError::Backend(format!(
+                        "Bitcoin input signing failed at input {}: {}",
+                        input_index,
+                        error,
+                    ))
+                })?;
+
+            if !input.script_sig.is_empty() {
+                return Err(SettlementError::Backend(format!(
+                    "native SegWit input {} unexpectedly produced a nonempty scriptSig",
+                    input_index,
+                )));
+            }
+
+            if input.witness.len() != 2 {
+                return Err(SettlementError::Backend(format!(
+                    "P2WPKH input {} must contain exactly two witness items; received {}",
+                    input_index,
+                    input.witness.len(),
+                )));
+            }
+
+            let transaction_input = materialized
+                .transaction
+                .input
+                .get_mut(input_index)
+                .ok_or_else(|| {
+                    SettlementError::Backend(format!(
+                        "materialized transaction is missing input {}",
+                        input_index,
+                    ))
+                })?;
+
+            // Install the actual unlocking data into the transaction
+            // that will be finalized and relayed.
+            transaction_input.script_sig = input.script_sig.clone();
+            transaction_input.witness = input.witness.clone();
+        }
+
+        // ---------------------------------------------------------
+        // 3. Verify all inputs are signed before finalization.
+        // ---------------------------------------------------------
+
+        for (input_index, transaction_input) in
+            materialized.transaction.input.iter().enumerate()
+        {
+            if !transaction_input.script_sig.is_empty() {
+                return Err(SettlementError::Backend(format!(
+                    "native SegWit input {} has an unexpected scriptSig",
+                    input_index,
+                )));
+            }
+
+            if transaction_input.witness.len() != 2 {
+                return Err(SettlementError::Backend(format!(
+                    "input {} is not fully witness-authorized",
+                    input_index,
+                )));
+            }
+        }
+
+        let txid = materialized.transaction.compute_txid();
+        let wtxid = materialized.transaction.compute_wtxid();
+
+        // Keep the observed transaction wrapper synchronized with
+        // the now-signed transaction.
+        materialized.txid = txid;
+
+        eprintln!(
+            "[bitcoin-signed] txid={} wtxid={} inputs={} outputs={} submission={}",
+            txid,
+            wtxid,
+            materialized.transaction.input.len(),
+            materialized.transaction.output.len(),
+            submission,
+        );
+
+        // ---------------------------------------------------------
+        // 4. Build the finalized settlement receipt.
+        //
+        // The original EventReceipt is consumed here. Its Heritage
+        // is balanced without cloning or reconstructing a Direction.
+        // ---------------------------------------------------------
+
+        let crate::qpeventreceipt::EventReceipt {
+            event,
+            locked,
+            ..
+        } = signing_receipt;
+
+        let script_sig = materialized
+            .transaction
+            .input
+            .first()
+            .map(|input| input.script_sig.clone())
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "signed settlement has no transaction inputs".into(),
+                )
+            })?;
+
+        let settlement_receipt = SettlementReceipt::new(
+            SettlementEngine::balance(event),
+            SettlementState::Pending,
+            locked,
+            script_sig,
+        );
+
+        let finalized = FinalizedSettlement::new(
+            Some(settlement_receipt),
+            materialized.transaction,
+            Some(source),
+            Some(payload.clone()),
+            Some(submission),
+        );
+
+        // ---------------------------------------------------------
+        // 5. Queue the signed transaction for Electrum relay.
+        //
+        // submit() confirms local queue acceptance only. The
+        // Electrum worker reports network acceptance asynchronously.
+        // ---------------------------------------------------------
+
+        let relay_txid = self
+            .electrum
+            .submit(finalized.transaction.clone())
+            .map_err(|error| {
+                SettlementError::Backend(format!(
+                    "signed transaction could not be queued for Electrum relay: {}",
+                    error,
+                ))
+            })?;
+
+        if relay_txid != finalized.txid() {
+            return Err(SettlementError::Backend(format!(
+                "Electrum queue txid mismatch: queued={} finalized={}",
+                relay_txid,
+                finalized.txid(),
+            )));
+        }
+
+        // ---------------------------------------------------------
+        // 6. Persist the authoritative receive event.
         // ---------------------------------------------------------
 
         let receipt = finalized
@@ -400,10 +586,6 @@ impl BitcoinObservationPipeline {
                 )
             })?;
 
-        // ---------------------------------------------------------
-        // Persist the authoritative receive event.
-        // ---------------------------------------------------------
-
         qp_hd::commands::persist_network_event(
             substrate,
             self.activation,
@@ -411,8 +593,10 @@ impl BitcoinObservationPipeline {
             &receipt.event,
         )?;
 
+        let confirmations = ConfirmationReport::pending(txid);
+
         println!(
-            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} outputs={} total_value_sat={} destination_value_sat={} txid={} confirmations={}",
+            "bitcoin_pipeline=signed_and_queued substrate={} activation={} network={} submission={} inputs={} outputs={} total_value_sat={} destination_value_sat={} txid={} wtxid={} relay=queued confirmations={}",
             substrate,
             self.activation,
             self.network,
@@ -421,7 +605,8 @@ impl BitcoinObservationPipeline {
             payload.output_count(),
             total_value_sat,
             destination_value_sat,
-            finalized.txid(),
+            txid,
+            wtxid,
             confirmations.confirmations,
         );
 
