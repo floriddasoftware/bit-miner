@@ -8,6 +8,7 @@ use bitcoin::{ScriptBuf, Transaction, Txid};
 use qp_hd::{PQ44Event, QP44Event};
 
 use crate::{
+    bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
     bitcoinreceipt::SettlementReceipt,
     broadcast::FinalizedSettlement,
@@ -212,10 +213,16 @@ impl SettlementEngine {
         report
     }
 
-    /// Materialize and sign the transaction, then return its initial
-    /// confirmation state.
+    /// Materialize and sign the consolidation transaction, then return
+    /// its initial confirmation state.
     ///
-    /// The receipt is transferred into new_transact(), where Direction
+    /// The collector supplies both the selected inputs and the single
+    /// destination output whose scriptPubKey it has already assigned.
+    ///
+    /// The output is forwarded unchanged to `new_transact()`. This
+    /// layer does not create, mutate, or reassign destination outputs.
+    ///
+    /// The receipt is transferred into `new_transact()`, where Direction
     /// is constructed from its Heritage. The same Heritage is returned
     /// in the receipt after signing, without cloning.
     ///
@@ -226,6 +233,7 @@ impl SettlementEngine {
         &self,
         receipt: EventReceipt,
         bitcoin_inputs: Vec<BitcoinInput>,
+        bitcoin_outputs: Vec<BitcoinOutput>,
         observed: ObservedBitcoinTransaction,
         submission: usize,
     ) -> Result<
@@ -238,6 +246,13 @@ impl SettlementEngine {
             ));
         }
 
+        if bitcoin_outputs.len() != 1 {
+            return Err(SettlementError::Backend(format!(
+                "Bitcoin consolidation requires exactly one collector-assigned output; received {}",
+                bitcoin_outputs.len(),
+            )));
+        }
+
         // Preserve the source before materialization consumes the
         // observed transaction wrapper.
         let source = observed.source.clone();
@@ -245,13 +260,19 @@ impl SettlementEngine {
         // Materialization consumes the receipt, constructs Direction
         // internally, signs the inputs, and returns the receipt with
         // its original Heritage ownership restored.
-        let (transaction, payload, signing_receipt) =
-            Self::materialize(
-                receipt,
-                bitcoin_inputs,
-                source.clone(),
-                submission,
-            )?;
+        //
+        // The already-assigned collector output is passed through.
+        let (
+            transaction,
+            payload,
+            signing_receipt,
+        ) = Self::materialize(
+            receipt,
+            bitcoin_inputs,
+            bitcoin_outputs,
+            source.clone(),
+            submission,
+        )?;
 
         let txid = transaction.compute_txid();
 
@@ -309,10 +330,14 @@ impl SettlementEngine {
     /// `new_transact()` constructs Direction internally and returns
     /// the receipt after signing, so this layer never constructs or
     /// separately owns a Direction.
+    ///
+    /// The collector-assigned output is consumed by the transaction
+    /// builder without being reassigned here.
     #[inline]
     fn materialize(
         receipt: EventReceipt,
         bitcoin_inputs: Vec<BitcoinInput>,
+        bitcoin_outputs: Vec<BitcoinOutput>,
         source: crate::observestream::BitcoinObservationSource,
         submission: usize,
     ) -> Result<
@@ -325,10 +350,18 @@ impl SettlementEngine {
             ));
         }
 
+        if bitcoin_outputs.len() != 1 {
+            return Err(SettlementError::Backend(format!(
+                "cannot materialize consolidation with {} destination outputs; expected exactly one",
+                bitcoin_outputs.len(),
+            )));
+        }
+
         let (materialized, payload, receipt) =
             ObservedBitcoinTransaction::new_transact(
                 receipt,
                 bitcoin_inputs,
+                bitcoin_outputs,
                 source,
                 submission,
             )
