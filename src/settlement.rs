@@ -6,10 +6,6 @@ use std::{
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use qp_hd::{PQ44Event, QP44Event};
-use qtm_graph::graph::{
-    frame::Direction,
-    scale::Scale,
-};
 
 use crate::{
     bitcoinpayload::BitcoinPayload,
@@ -219,6 +215,10 @@ impl SettlementEngine {
     /// Materialize and sign the transaction, then return its initial
     /// confirmation state.
     ///
+    /// The receipt is transferred into new_transact(), where Direction
+    /// is constructed from its Heritage. The same Heritage is returned
+    /// in the receipt after signing, without cloning.
+    ///
     /// The returned confirmation report is Pending. This method does not
     /// claim that the transaction has been broadcast or mined.
     #[inline]
@@ -238,37 +238,20 @@ impl SettlementEngine {
             ));
         }
 
-        let EventReceipt {
-            event,
-            state,
-            locked,
-            script_pubkey,
-        } = receipt;
-
-        let QP44Event {
-            heritage,
-            qtm,
-            depth,
-        } = event;
-
-        // Direction takes ownership of Heritage. Keep Direction alive
-        // through materialization, then recover the owned Heritage below.
-        let direction = Direction::from_heritage(
-            heritage,
-            Scale::Global,
-        );
-
-        // Preserve the source before passing the observed transaction
-        // into materialization.
+        // Preserve the source before materialization consumes the
+        // observed transaction wrapper.
         let source = observed.source.clone();
 
-        // Materialize and sign using the event's transition direction.
-        let (transaction, payload) = Self::materialize(
-            &bitcoin_inputs,
-            observed,
-            &direction,
-            submission,
-        )?;
+        // Materialization consumes the receipt, constructs Direction
+        // internally, signs the inputs, and returns the receipt with
+        // its original Heritage ownership restored.
+        let (transaction, payload, signing_receipt) =
+            Self::materialize(
+                receipt,
+                bitcoin_inputs,
+                source.clone(),
+                submission,
+            )?;
 
         let txid = transaction.compute_txid();
 
@@ -282,20 +265,8 @@ impl SettlementEngine {
                 )
             })?;
 
-        // Recover the owned Heritage after materialization has finished
-        // borrowing Direction.
-        let signing_receipt = EventReceipt {
-            event: QP44Event {
-                heritage: direction.into_heritage(),
-                qtm,
-                depth,
-            },
-            state,
-            locked,
-            script_pubkey,
-        };
-
-        // A signed transaction remains Pending until chain confirmation.
+        // The returned receipt is now consumed by settlement.
+        // No Heritage clone or second Direction is required.
         let settlement_receipt = Self::settle(
             signing_receipt,
             script_sig,
@@ -333,30 +304,42 @@ impl SettlementEngine {
         )
     }
 
+    /// Materialize using the receipt-owned Heritage.
+    ///
+    /// `new_transact()` constructs Direction internally and returns
+    /// the receipt after signing, so this layer never constructs or
+    /// separately owns a Direction.
     #[inline]
     fn materialize(
-        bitcoin_inputs: &[BitcoinInput],
-        observed: ObservedBitcoinTransaction,
-        direction: &Direction,
+        receipt: EventReceipt,
+        bitcoin_inputs: Vec<BitcoinInput>,
+        source: crate::observestream::BitcoinObservationSource,
         submission: usize,
-    ) -> Result<(Transaction, BitcoinPayload), SettlementError> {
+    ) -> Result<
+        (Transaction, BitcoinPayload, EventReceipt),
+        SettlementError,
+    > {
         if bitcoin_inputs.is_empty() {
             return Err(SettlementError::Unsupported(
                 "cannot materialize a transaction without inputs",
             ));
         }
 
-        let (materialized, payload) =
+        let (materialized, payload, receipt) =
             ObservedBitcoinTransaction::new_transact(
-                bitcoin_inputs.to_vec(),
-                observed.source,
-                direction,
+                receipt,
+                bitcoin_inputs,
+                source,
                 submission,
             )
             .map_err(|error| {
                 SettlementError::Backend(error.to_string())
             })?;
 
-        Ok((materialized.transaction, payload))
+        Ok((
+            materialized.transaction,
+            payload,
+            receipt,
+        ))
     }
 }
