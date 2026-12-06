@@ -114,10 +114,10 @@ impl From<io::Error> for SettlementError {
 pub struct SettlementEngine;
 
 impl SettlementEngine {
-    /// Create a settlement receipt after the requested processing stage.
+    /// Create a settlement receipt for the requested processing stage.
     ///
-    /// `Pending` is used by `process`: a signed transaction is not
-    /// proof that Bitcoin has accepted or confirmed it.
+    /// `Pending` is used by `process`: a signed transaction is not proof
+    /// that Bitcoin has accepted or confirmed it.
     #[inline(always)]
     fn settle(
         receipt: EventReceipt,
@@ -238,8 +238,6 @@ impl SettlementEngine {
             ));
         }
 
-        // Preserve the event fields while constructing the transition
-        // direction needed by transaction materialization.
         let EventReceipt {
             event,
             state,
@@ -253,31 +251,20 @@ impl SettlementEngine {
             depth,
         } = event;
 
+        // Direction takes ownership of Heritage. Keep Direction alive
+        // through materialization, then recover the owned Heritage below.
         let direction = Direction::from_heritage(
             heritage,
             Scale::Global,
         );
 
-        // Rebuild the receipt so the signing helper receives the complete
-        // authoritative event, including its QTM coordinate and script.
-        let signing_receipt = EventReceipt {
-            event: QP44Event {
-                heritage: direction.heritage(),
-                qtm,
-                depth,
-            },
-            state,
-            locked,
-            script_pubkey,
-        };
+        // Preserve the source before passing the observed transaction
+        // into materialization.
+        let source = observed.source.clone();
 
-        let source = observed.source;
-
-        // Materialization constructs the exact transaction and signs every
-        // input against its actual previous-output value and script.
+        // Materialize and sign using the event's transition direction.
         let (transaction, payload) = Self::materialize(
-            &signing_receipt,
-            bitcoin_inputs,
+            &bitcoin_inputs,
             observed,
             &direction,
             submission,
@@ -285,8 +272,6 @@ impl SettlementEngine {
 
         let txid = transaction.compute_txid();
 
-        // Native SegWit inputs normally have an empty scriptSig. Preserve
-        // the first input's scriptSig in the QP settlement receipt.
         let script_sig = transaction
             .input
             .first()
@@ -297,7 +282,20 @@ impl SettlementEngine {
                 )
             })?;
 
-        // A signed transaction is still pending until chain confirmation.
+        // Recover the owned Heritage after materialization has finished
+        // borrowing Direction.
+        let signing_receipt = EventReceipt {
+            event: QP44Event {
+                heritage: direction.into_heritage(),
+                qtm,
+                depth,
+            },
+            state,
+            locked,
+            script_pubkey,
+        };
+
+        // A signed transaction remains Pending until chain confirmation.
         let settlement_receipt = Self::settle(
             signing_receipt,
             script_sig,
@@ -337,8 +335,7 @@ impl SettlementEngine {
 
     #[inline]
     fn materialize(
-        event_receipt: &EventReceipt,
-        bitcoin_inputs: Vec<BitcoinInput>,
+        bitcoin_inputs: &[BitcoinInput],
         observed: ObservedBitcoinTransaction,
         direction: &Direction,
         submission: usize,
@@ -351,8 +348,7 @@ impl SettlementEngine {
 
         let (materialized, payload) =
             ObservedBitcoinTransaction::new_transact(
-                event_receipt,
-                bitcoin_inputs,
+                bitcoin_inputs.to_vec(),
                 observed.source,
                 direction,
                 submission,
