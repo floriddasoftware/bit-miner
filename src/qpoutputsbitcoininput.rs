@@ -3,7 +3,9 @@ use std::{error::Error, fmt};
 use bitcoin::{
     hashes::Hash,
     secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey},
-    OutPoint, PublicKey, ScriptBuf, Sequence, Witness,
+    sighash::{EcdsaSighashType, SighashCache},
+    Amount, CompressedPublicKey, OutPoint, PublicKey, ScriptBuf, Sequence,
+    Transaction, Witness,
 };
 
 use quantom_value::{QuantPerm, Retain};
@@ -13,7 +15,6 @@ use crate::{
     bitcoinpayload::PayloadComponent,
     miner::Miner,
     qpeventreceipt::EventReceipt,
-    spend::{p2wpkh_sighash, sign_p2wpkh_input, SIGHASH_ALL},
 };
 
 #[derive(Debug)]
@@ -22,7 +23,6 @@ pub enum SigningError {
     PreviousOutputMismatch { index: usize },
     PreviousOutputValueMismatch { index: usize },
     InvalidPrivateKey(String),
-    PreviousOutputScriptMismatch { index: usize },
     PublicKeyMismatch { index: usize },
     Sighash(String),
 }
@@ -48,14 +48,9 @@ impl fmt::Display for SigningError {
             Self::InvalidPrivateKey(error) => {
                 write!(f, "invalid Bitcoin private key: {}", error)
             }
-            Self::PreviousOutputScriptMismatch { index } => write!(
-                f,
-                "wallet public key does not control previous output at input {}",
-                index,
-            ),
             Self::PublicKeyMismatch { index } => write!(
                 f,
-                "stored public key does not match EventReceipt signing key at input {}",
+                "stored public key does not match signing key at input {}",
                 index,
             ),
             Self::Sighash(error) => {
@@ -67,7 +62,6 @@ impl fmt::Display for SigningError {
 
 impl Error for SigningError {}
 
-#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct BitcoinInput {
     pub previous_output: OutPoint,
@@ -198,40 +192,72 @@ impl BitcoinInput {
         (retained, input)
     }
 
-    #[inline]
+    /// Signs this input using the provided private key and BIP-143
+    /// P2WPKH signature hash.
+    pub fn sign(
+        &mut self,
+        private_key: [u8; 32],
+        tx: &mut Transaction,
+        input_index: usize,
+        sighash_type: EcdsaSighashType,
+    ) -> Result<(), SigningError> {
+        let secret_key = SecretKey::from_slice(&private_key)
+            .map_err(|error| {
+                SigningError::InvalidPrivateKey(error.to_string())
+            })?;
+
+        self.sign_with_secret(tx, input_index, sighash_type, &secret_key)
+    }
+
+    /// Signs this input using the QP event coordinate as the private key.
+    /// Copies the resulting script_sig and witness back onto this input and
+    /// returns the retained depth metric.
     pub fn sign_with_event(
         &mut self,
         event_receipt: &EventReceipt,
-        transaction: &bitcoin::Transaction,
+        tx: &mut Transaction,
         input_index: usize,
-        output_value: u64,
-        output_script: &ScriptBuf,
+        sighash_type: EcdsaSighashType,
     ) -> Result<Retain, SigningError> {
-        self.sign(
-            &event_receipt.event.heritage.state,
-            event_receipt.event.qtm.coordinate,
-            transaction,
-            input_index,
-            output_value,
-            output_script,
+        let secret_key = SecretKey::from_slice(
+            &event_receipt.event.qtm.coordinate,
         )
-    }
+        .map_err(|error| {
+            SigningError::InvalidPrivateKey(error.to_string())
+        })?;
 
-    pub fn sign(
-        &mut self,
-        manifold: &QuantPerm,
-        private_key: [u8; 32],
-        transaction: &bitcoin::Transaction,
-        input_index: usize,
-        output_value: u64,
-        output_script: &ScriptBuf,
-    ) -> Result<Retain, SigningError> {
-        let transaction_input = transaction
+        self.sign_with_secret(tx, input_index, sighash_type, &secret_key)?;
+
+        let transaction_input = tx
             .input
             .get(input_index)
             .ok_or(SigningError::InputIndexOutOfRange {
                 index: input_index,
-                input_count: transaction.input.len(),
+                input_count: tx.input.len(),
+            })?;
+
+        self.script_sig = transaction_input.script_sig.clone();
+        self.witness = transaction_input.witness.clone();
+
+        Ok(self.deep(
+            &event_receipt.event.heritage.state,
+            input_index,
+        ))
+    }
+
+    fn sign_with_secret(
+        &self,
+        tx: &mut Transaction,
+        input_index: usize,
+        sighash_type: EcdsaSighashType,
+        secret_key: &SecretKey,
+    ) -> Result<(), SigningError> {
+        let transaction_input = tx
+            .input
+            .get(input_index)
+            .ok_or(SigningError::InputIndexOutOfRange {
+                index: input_index,
+                input_count: tx.input.len(),
             })?;
 
         if transaction_input.previous_output != self.previous_output {
@@ -240,113 +266,70 @@ impl BitcoinInput {
             });
         }
 
-        if output_value != self.value {
-            return Err(SigningError::PreviousOutputValueMismatch {
-                index: input_index,
-            });
-        }
-
-        let secret_key = SecretKey::from_slice(&private_key)
-            .map_err(|error| {
-                SigningError::InvalidPrivateKey(error.to_string())
-            })?;
-
         let secp = Secp256k1::new();
-        let secp_public_key =
-            SecpPublicKey::from_secret_key(&secp, &secret_key);
 
-        let derived_public_key = PublicKey::new(secp_public_key);
-        let public_key_bytes = derived_public_key.to_bytes();
+        let secp_pubkey =
+            SecpPublicKey::from_secret_key(&secp, secret_key);
 
-        if self.public_key != derived_public_key {
+        let compressed_pubkey = CompressedPublicKey(secp_pubkey);
+        let pubkey = PublicKey::from(compressed_pubkey);
+
+        if self.public_key != pubkey {
             return Err(SigningError::PublicKeyMismatch {
                 index: input_index,
             });
         }
 
-        let pubkey_hash = bitcoin::WPubkeyHash::hash(&public_key_bytes);
-        let expected_script = ScriptBuf::new_p2wpkh(&pubkey_hash);
+        let script_code = ScriptBuf::new_p2pkh(&pubkey.pubkey_hash());
 
-        if output_script != &expected_script {
-            return Err(SigningError::PreviousOutputScriptMismatch {
-                index: input_index,
-            });
-        }
+        let sighash = {
+            let mut sighash_cache = SighashCache::new(&*tx);
 
-        let retained = self.deep(manifold, input_index);
-
-        let txid_bytes: Vec<[u8; 32]> = transaction
-            .input
-            .iter()
-            .map(|input| input.previous_output.txid.to_byte_array())
-            .collect();
-
-        let prevouts: Vec<(&[u8; 32], u32)> = transaction
-            .input
-            .iter()
-            .zip(txid_bytes.iter())
-            .map(|(input, txid)| {
-                (txid, input.previous_output.vout)
-            })
-            .collect();
-
-        let sequences: Vec<u32> = transaction
-            .input
-            .iter()
-            .map(|input| input.sequence.to_consensus_u32())
-            .collect();
-
-        let outputs: Vec<(i64, &[u8])> = transaction
-            .output
-            .iter()
-            .map(|output| {
-                (
-                    output.value.to_sat() as i64,
-                    output.script_pubkey.as_bytes(),
+            sighash_cache
+                .p2wpkh_signature_hash(
+                    input_index,
+                    &script_code,
+                    Amount::from_sat(self.value),
+                    sighash_type,
                 )
-            })
-            .collect();
+                .map_err(|error| {
+                    SigningError::Sighash(error.to_string())
+                })?
+        };
 
-        let pubkey_hash_bytes = pubkey_hash.to_byte_array();
+        let message = Message::from_digest(sighash.to_byte_array());
+        let signature = secp.sign_ecdsa(&message, secret_key);
 
-        let sighash = p2wpkh_sighash(
-            transaction.version.0,
-            &prevouts,
-            &sequences,
-            input_index,
-            &pubkey_hash_bytes,
-            self.value as i64,
-            &outputs,
-            transaction.lock_time.to_consensus_u32(),
-            SIGHASH_ALL,
-        )
-        .map_err(|error| {
-            SigningError::Sighash(format!("{error:?}"))
-        })?;
+        let bitcoin_signature = bitcoin::ecdsa::Signature {
+            signature,
+            sighash_type,
+        };
 
-        let witness_items = sign_p2wpkh_input(
-            &sighash,
-            &private_key,
-            &public_key_bytes,
-            |_, digest| {
-                let message = Message::from_digest(*digest);
-                secp.sign_ecdsa(&message, &secret_key)
-                    .serialize_der()
-                    .to_vec()
-            },
-            SIGHASH_ALL,
-        );
+        let mut witness = Witness::new();
+        witness.push(bitcoin_signature.to_vec());
+        witness.push(compressed_pubkey.to_bytes());
 
-        self.script_sig = ScriptBuf::new();
-        self.witness = Witness::from_slice(&witness_items);
+        let transaction_input = tx
+            .input
+            .get_mut(input_index)
+            .ok_or(SigningError::InputIndexOutOfRange {
+                index: input_index,
+                input_count: tx.input.len(),
+            })?;
 
-        Ok(retained)
+        transaction_input.script_sig = ScriptBuf::new();
+        transaction_input.witness = witness;
+
+        Ok(())
     }
 }
 
 impl PayloadComponent for BitcoinInput {
     #[inline(always)]
     fn retained(&self, manifold: &QuantPerm) -> Retain {
-        manifold.retain(self.payload_mass(), manifold.dimension())
+        manifold.retain(
+            self.payload_mass(),
+            manifold.dimension(),
+        )
     }
 }
