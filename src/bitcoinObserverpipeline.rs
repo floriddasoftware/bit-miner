@@ -1,3 +1,5 @@
+use bitcoin::{sighash::EcdsaSighashType, Transaction};
+
 use qp_hd::{
     protocol_id::LockedStructure,
     protocolvalue::Qtm,
@@ -377,6 +379,8 @@ impl BitcoinObservationPipeline {
             )));
         }
 
+        let tx_ref: &mut Transaction = &mut materialized.transaction;
+
         for (input_index, input) in payload.inputs.iter_mut().enumerate() {
             if input.previous_output.txid != observed.txid {
                 return Err(SettlementError::Backend(format!(
@@ -410,15 +414,12 @@ impl BitcoinObservationPipeline {
                 )));
             }
 
-            let previous_output_script = &previous_output.script_pubkey;
-
             input
                 .sign_with_event(
                     &signing_receipt,
-                    &materialized.transaction,
+                    tx_ref,
                     input_index,
-                    previous_output_value,
-                    previous_output_script,
+                    EcdsaSighashType::All,
                 )
                 .map_err(|error| {
                     SettlementError::Backend(format!(
