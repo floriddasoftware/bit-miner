@@ -32,7 +32,13 @@ use crate::{
     bitcoinpayload::PayloadComponent,
     miner::Miner,
     qpeventreceipt::EventReceipt,
+    spend::{
+        p2wpkh_sighash,
+        sign_p2wpkh_input,
+        SIGHASH_ALL,
+    },
 };
+use bitcoin::hashes::hash160;
 
 #[derive(Debug)]
 pub enum SigningError {
@@ -252,8 +258,7 @@ impl BitcoinInput {
         )
     }
 
-    /// Fill and sign a native SegWit P2WPKH input.
-    #[inline]
+
     pub fn sign(
         &mut self,
         manifold: &QuantPerm,
@@ -263,6 +268,8 @@ impl BitcoinInput {
         output_value: u64,
         output_script: &ScriptBuf,
     ) -> Result<Retain, SigningError> {
+        use bitcoin::hashes::Hash;
+
         let transaction_input =
             transaction.input.get(input_index).ok_or(
                 SigningError::InputIndexOutOfRange {
@@ -271,7 +278,6 @@ impl BitcoinInput {
                 },
             )?;
 
-        // Validate the transaction input against the materialized payload.
         if transaction_input.previous_output != self.previous_output {
             return Err(
                 SigningError::PreviousOutputMismatch {
@@ -280,7 +286,6 @@ impl BitcoinInput {
             );
         }
 
-        // Derive the signing key.
         let secret_key =
             SecretKey::from_slice(&private_key).map_err(
                 |error| {
@@ -301,8 +306,6 @@ impl BitcoinInput {
         let public_key = PublicKey::new(secp_public_key);
         let public_key_bytes = public_key.to_bytes();
 
-        // Verify that the supplied private key controls
-        // the previous output before modifying this input.
         let pubkey_hash =
             bitcoin::WPubkeyHash::hash(&public_key_bytes);
 
@@ -317,55 +320,88 @@ impl BitcoinInput {
             );
         }
 
-        // Calculate retained state without mutating the input.
         let retained = self.deep(manifold, input_index);
 
-        // Construct the signature hash for this transaction input.
-        let sighash = SighashCache::new(transaction)
-            .p2wpkh_signature_hash(
-                input_index,
-                output_script,
-                Amount::from_sat(output_value),
-                EcdsaSighashType::All,
-            )
-            .map_err(|error| {
-                SigningError::Sighash(
-                    error.to_string(),
+        // Build BIP143 transaction-wide input data.
+        let txid_bytes: Vec<[u8; 32]> = transaction
+            .input
+            .iter()
+            .map(|input| {
+                input.previous_output.txid.to_byte_array()
+            })
+            .collect();
+
+        let prevouts: Vec<(&[u8; 32], u32)> = transaction
+            .input
+            .iter()
+            .zip(txid_bytes.iter())
+            .map(|(input, txid)| {
+                (txid, input.previous_output.vout)
+            })
+            .collect();
+
+        let sequences: Vec<u32> = transaction
+            .input
+            .iter()
+            .map(|input| input.sequence.to_consensus_u32())
+            .collect();
+
+        let outputs: Vec<(i64, &[u8])> = transaction
+            .output
+            .iter()
+            .map(|output| {
+                (
+                    output.value.to_sat() as i64,
+                    output.script_pubkey.as_bytes(),
                 )
-            })?;
+            })
+            .collect();
 
-        let message =
-            Message::from_slice(&sighash.to_byte_array())
-                .map_err(|error| {
-                    SigningError::InvalidMessage(
-                        error.to_string(),
-                    )
-                })?;
+        let pubkey_hash_bytes = pubkey_hash.to_byte_array();
 
-        // Sign the validated message.
-        let signature =
-            secp.sign_ecdsa(&message, &secret_key);
+        let sighash = p2wpkh_sighash(
+            transaction.version.0,
+            &prevouts,
+            &sequences,
+            input_index,
+            &pubkey_hash_bytes,
+            output_value as i64,
+            &outputs,
+            transaction.lock_time.to_consensus_u32(),
+            SIGHASH_ALL,
+        )
+        .map_err(|error| {
+            SigningError::Sighash(format!("{error:?}"))
+        })?;
 
-        let mut signature_bytes =
-            signature.serialize_der().to_vec();
+        let witness_items = sign_p2wpkh_input(
+            &sighash,
+            &private_key,
+            &public_key_bytes,
+            |_, digest| {
+                let message =
+                    Message::from_digest(*digest);
 
-        signature_bytes.push(
-            EcdsaSighashType::All as u8,
+                secp.sign_ecdsa(
+                    &message,
+                    &secret_key,
+                )
+                .serialize_der()
+                .to_vec()
+            },
+            SIGHASH_ALL,
         );
 
-        // Build the final native SegWit witness locally.
-        let witness = Witness::from_slice(&[
-            signature_bytes.as_slice(),
-            public_key_bytes.as_slice(),
-        ]);
+        let witness = Witness::from_slice(
+            &witness_items,
+        );
 
-        // Commit signing state only after successful signing.
         self.script_sig = ScriptBuf::new();
         self.witness = witness;
 
         Ok(retained)
     }
-}
+
 
 impl PayloadComponent for BitcoinInput {
     #[inline(always)]
