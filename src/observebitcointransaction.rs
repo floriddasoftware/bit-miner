@@ -224,24 +224,24 @@ pub fn from_settlementtransaction(
 
             let fee = BitcoinPayload::replay_sat(input.value);
 
-            let output_value = input.value.checked_sub(fee).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Input {} value ({} sat) is less than replay fee ({} sat)",
-                        position,
-                        input.value,
-                        fee,
-                    ),
-                )
-            })?;
+let output_value = input.value.checked_add(fee).ok_or_else(|| {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "Input {} output value overflow: input={} sat replay_fee={} sat",
+            position,
+            input.value,
+            fee,
+        ),
+    )
+})?;
 
-            total_fee = total_fee.checked_add(fee).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Total replay fee overflow",
-                )
-            })?;
+total_fee = total_fee.checked_add(fee).ok_or_else(|| {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Total replay fee overflow",
+    )
+})?;
 
             let (mut output, _) = BitcoinOutput::new(
                 manifold,
@@ -334,12 +334,12 @@ pub fn from_settlementtransaction(
                 )
             })?;
 
-        let actual_fee = input_value.checked_sub(output_value).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Materialized outputs exceed input value",
-            )
-        })?;
+let actual_fee = output_value.checked_sub(input_value).ok_or_else(|| {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Materialized output value is below input value",
+    )
+})?;
 
         if actual_fee != total_fee {
             return Err(std::io::Error::new(
