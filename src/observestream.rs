@@ -16,17 +16,16 @@ use bitcoin::Txid;
 use futures_util::{SinkExt, StreamExt};
 use qp_hd::{
     commands::{
-        load_budget,
-        load_wirepackets,
-        persist_finalized,
-        persist_input,
-        persist_outputs,
-        persist_wirepackets,
-        persist_psbt,
-        substrate_root,
-        wirepackets_file_path,
-        wirepackets_path,
-    },
+    load_budget,
+    load_wirepackets,
+    persist_input,
+    persist_outputs,
+    persist_wirepackets,
+    persist_psbt,
+    substrate_root,
+    wirepackets_file_path,
+    wirepackets_path,
+},
     pathsregistry::CoinType,
 };
 
@@ -43,7 +42,6 @@ use tokio_tungstenite::{
 
 use crate::{
 broadcast::{
-    encode_finalized,
     FinalizedSettlement,
     WirePacket,
 },
@@ -484,30 +482,6 @@ pub async fn refresh(
     else {
         return Ok(None);
     };
-    
-let finalized_bytes = encode_finalized(&finalized)?;
-
-persist_finalized(
-    substrate,
-    activation,
-    &network,
-    submission,
-    &finalized_bytes,
-)
-.map_err(|e| {
-    fail(format!(
-        "finalized settlement persistence failed: \
-         substrate={substrate} activation={activation} \
-         network={network} submission={submission}: {e}"
-    ))
-})?;
-
-println!(
-    "finalized_settlement=persisted \
-     substrate={substrate} activation={activation} \
-     network={network} submission={submission} bytes={}",
-    finalized_bytes.len(),
-);
 
     let tx = &finalized.transaction;
     let txid = tx.compute_txid();
