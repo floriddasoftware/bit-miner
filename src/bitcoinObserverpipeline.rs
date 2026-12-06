@@ -1,4 +1,3 @@
-
 use bitcoin::{sighash::EcdsaSighashType, Transaction};
 
 use qp_hd::{
