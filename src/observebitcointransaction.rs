@@ -1,3 +1,4 @@
+
 use bitcoin::{
     Amount,
     ScriptBuf,
@@ -73,104 +74,106 @@ impl ObservedBitcoinTransaction {
     }
 
     #[inline(always)]
-pub fn from_settlementtransaction(
-    transaction: bitcoin::Transaction,
-    finalizedsettlement: &FinalizedSettlement,
-) -> ObservationResult<Self> {
-    let receipt = finalizedsettlement
-        .receipt
-        .as_ref()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Finalized settlement has no event receipt",
-            )
-        })?;
+    pub fn from_settlementtransaction(
+        transaction: bitcoin::Transaction,
+        finalizedsettlement: &FinalizedSettlement,
+    ) -> ObservationResult<Self> {
+        let receipt = finalizedsettlement
+            .receipt
+            .as_ref()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Finalized settlement has no event receipt",
+                )
+            })?;
 
-    let source = finalizedsettlement
-        .source
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Finalized settlement has no observation source",
-            )
-        })?;
+        let source = finalizedsettlement
+            .source
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Finalized settlement has no observation source",
+                )
+            })?;
 
-    let payload = finalizedsettlement
-        .payload
-        .as_ref()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Finalized settlement has no Bitcoin payload",
-            )
-        })?;
+        let payload = finalizedsettlement
+            .payload
+            .as_ref()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Finalized settlement has no Bitcoin payload",
+                )
+            })?;
 
-    let submission = finalizedsettlement
-        .submission
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Finalized settlement has no submission index",
-            )
-        })?;
+        let submission = finalizedsettlement
+            .submission
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Finalized settlement has no submission index",
+                )
+            })?;
 
-    if transaction.compute_txid()
-        != finalizedsettlement.transaction.compute_txid()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Transaction does not match finalized settlement",
+        if transaction.compute_txid()
+            != finalizedsettlement.transaction.compute_txid()
+        {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Transaction does not match finalized settlement",
+                )
+                .into(),
+            );
+        }
+
+        let txid = transaction.compute_txid();
+        let coinbase = Self::is_coinbase(&transaction);
+
+        let heritage = &receipt.event.heritage;
+        let transition_delta = heritage.transition.delta;
+
+        let weight = u64::try_from(
+            payload.replay_mass(&heritage.state),
         )
-        .into());
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Payload replay mass exceeds supported range: {error}"
+                ),
+            )
+        })?;
+
+        let fee = u64::try_from(
+            payload.fee_mass(
+                &heritage.state,
+                transition_delta,
+            ),
+        )
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Retained fee quantity exceeds supported range: {error}"
+                ),
+            )
+        })?;
+
+        Ok(Self {
+            observation: None,
+            source,
+            txid,
+            transaction,
+            coinbase,
+            fee: Some(fee),
+            weight: Some(weight),
+            depends: None,
+            template_index: Some(submission),
+            transition_delta: Some(transition_delta),
+        })
     }
-
-    let txid = transaction.compute_txid();
-    let coinbase = Self::is_coinbase(&transaction);
-
-    let heritage = &receipt.event.heritage;
-    let transition_delta = heritage.transition.delta;
-
-    let weight = u64::try_from(
-        payload.replay_mass(&heritage.state),
-    )
-    .map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "Payload replay mass exceeds supported range: {error}"
-            ),
-        )
-    })?;
-
-    let fee = u64::try_from(
-        payload.fee_mass(
-            &heritage.state,
-            transition_delta,
-        ),
-    )
-    .map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "Retained fee quantity exceeds supported range: {error}"
-            ),
-        )
-    })?;
-
-    Ok(Self {
-        observation: None,
-        source,
-        txid,
-        transaction,
-        coinbase,
-        fee: Some(fee),
-        weight: Some(weight),
-        depends: None,
-        template_index: Some(submission),
-        transition_delta: Some(transition_delta),
-    })
-}
 
     #[inline(always)]
     pub fn new_transaction(
@@ -198,11 +201,13 @@ pub fn from_settlementtransaction(
         submission: usize,
     ) -> ObservationResult<(Self, BitcoinPayload)> {
         if inputs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Cannot materialize a Bitcoin transaction without inputs",
-            )
-            .into());
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Cannot materialize a Bitcoin transaction without inputs",
+                )
+                .into(),
+            );
         }
 
         // The QTM coordinate is used only for output script assignment.
@@ -224,24 +229,25 @@ pub fn from_settlementtransaction(
 
             let fee = BitcoinPayload::replay_sat(input.value);
 
-let output_value = input.value.checked_add(fee).ok_or_else(|| {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!(
-            "Input {} output value overflow: input={} sat replay_fee={} sat",
-            position,
-            input.value,
-            fee,
-        ),
-    )
-})?;
+            // Restore input - fee = output.
+            let output_value = input.value.checked_sub(fee).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Input {} value ({} sat) is less than replay fee ({} sat)",
+                        position,
+                        input.value,
+                        fee,
+                    ),
+                )
+            })?;
 
-total_fee = total_fee.checked_add(fee).ok_or_else(|| {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "Total replay fee overflow",
-    )
-})?;
+            total_fee = total_fee.checked_add(fee).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Total replay fee overflow",
+                )
+            })?;
 
             let (mut output, _) = BitcoinOutput::new(
                 manifold,
@@ -292,7 +298,8 @@ total_fee = total_fee.checked_add(fee).ok_or_else(|| {
         })?;
 
         // Materialize the transaction from the payload inputs.
-        let transaction_inputs = payload.inputs
+        let transaction_inputs = payload
+            .inputs
             .iter()
             .map(|input| TxIn {
                 previous_output: input.previous_output,
@@ -302,7 +309,8 @@ total_fee = total_fee.checked_add(fee).ok_or_else(|| {
             })
             .collect::<Vec<_>>();
 
-        let transaction_outputs = payload.outputs
+        let transaction_outputs = payload
+            .outputs
             .iter()
             .map(|output| bitcoin::TxOut {
                 value: Amount::from_sat(output.value),
@@ -310,7 +318,8 @@ total_fee = total_fee.checked_add(fee).ok_or_else(|| {
             })
             .collect::<Vec<_>>();
 
-        let input_value = payload.inputs
+        let input_value = payload
+            .inputs
             .iter()
             .try_fold(0u64, |total, input| {
                 total.checked_add(input.value)
@@ -334,23 +343,26 @@ total_fee = total_fee.checked_add(fee).ok_or_else(|| {
                 )
             })?;
 
-let actual_fee = output_value.checked_sub(input_value).ok_or_else(|| {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "Materialized output value is below input value",
-    )
-})?;
+        // Verify input - output = actual fee.
+        let actual_fee = input_value.checked_sub(output_value).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Materialized outputs exceed input value",
+            )
+        })?;
 
         if actual_fee != total_fee {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Materialized fee mismatch: expected={} sat actual={} sat",
-                    total_fee,
-                    actual_fee,
-                ),
-            )
-            .into());
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Materialized fee mismatch: expected={} sat actual={} sat",
+                        total_fee,
+                        actual_fee,
+                    ),
+                )
+                .into(),
+            );
         }
 
         let transaction = bitcoin::Transaction {
