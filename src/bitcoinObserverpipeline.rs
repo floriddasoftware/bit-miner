@@ -357,9 +357,11 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        let destination = &bitcoin_outputs[0];
+        // Copy the scalar before moving bitcoin_outputs into settlement.
+        // This avoids keeping a borrow alive across the move.
+        let destination_value_sat = bitcoin_outputs[0].value;
 
-        if destination.script_pubkey.is_empty() {
+        if bitcoin_outputs[0].script_pubkey.is_empty() {
             return Err(SettlementError::Backend(
                 "consolidation destination has no assigned scriptPubKey".into(),
             ));
@@ -369,11 +371,8 @@ impl BitcoinObservationPipeline {
         // Materialize using the collector's actual inputs and
         // preassigned consolidation output.
         //
-        // The settlement layer must pass bitcoin_outputs through to
-        // ObservedBitcoinTransaction::new_transact().
-        //
-        // Signing must validate each actual previous-output script.
-        // The destination output must not be reassigned in new_transact.
+        // Signing validates each actual previous-output script.
+        // The destination output is not reassigned in new_transact.
         // ---------------------------------------------------------
 
         let (
@@ -421,7 +420,7 @@ impl BitcoinObservationPipeline {
             payload.input_count(),
             payload.output_count(),
             total_value_sat,
-            destination.value,
+            destination_value_sat,
             finalized.txid(),
             confirmations.confirmations,
         );
