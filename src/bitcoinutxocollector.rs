@@ -26,12 +26,18 @@ impl BitcoinUTXOCollector {
         Self
     }
 
-    /// Collect authorized UTXOs and prepare one consolidated destination.
+    /// Collect eligible spendable outputs from an authorized observation
+    /// and prepare one consolidated destination output.
     ///
-    /// Authorization states are indexed by the original transaction
-    /// output index (vout), not by the filtered input position.
+    /// AuthorizationState describes observation authorization and
+    /// concurrency status. It is not indexed by the transaction's vout.
     ///
-    /// The actual previous-output scripts are preserved on BitcoinInput.
+    /// When the observation is Authorized, every transaction output is
+    /// evaluated independently for spendability.
+    ///
+    /// The original vout and previous-output script are preserved on
+    /// every collected BitcoinInput.
+    ///
     /// A single new BitcoinOutput is assigned to the EventReceipt key.
     ///
     /// Returns:
@@ -57,12 +63,19 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        if authorization_states.len() != transaction.output.len() {
-            return Err(SettlementError::Backend(format!(
-                "authorization state count does not match transaction output count: states={} outputs={}",
-                authorization_states.len(),
-                transaction.output.len(),
-            )));
+        // Authorization applies to the observation, not to individual
+        // transaction outputs. An Authorized observation permits the
+        // collector to evaluate every output independently.
+        let observation_authorized = authorization_states
+            .iter()
+            .any(|state| {
+                matches!(state, AuthorizationState::Authorized)
+            });
+
+        if !observation_authorized {
+            return Err(SettlementError::Unsupported(
+                "observed transaction is not authorized for UTXO collection",
+            ));
         }
 
         let manifold = &event_receipt.event.heritage.state;
@@ -81,16 +94,11 @@ impl BitcoinUTXOCollector {
         let mut total_fee = 0u64;
         let mut inputs = Vec::new();
 
+        // Every transaction output is evaluated independently.
+        // AuthorizationState is deliberately not indexed by vout_index.
         for (vout_index, observed_output) in
             transaction.output.iter().enumerate()
         {
-            match authorization_states[vout_index] {
-                AuthorizationState::Authorized => {}
-                AuthorizationState::Unauthorized
-                | AuthorizationState::Spent
-                | AuthorizationState::Invalidated => continue,
-            }
-
             // Skip outputs that cannot be spent as ordinary UTXOs.
             let value = observed_output.value.to_sat();
 
@@ -98,6 +106,7 @@ impl BitcoinUTXOCollector {
                 continue;
             }
 
+            // Preserve the original transaction output index.
             let vout = u32::try_from(vout_index).map_err(|_| {
                 SettlementError::Backend(
                     "observed transaction output index exceeds u32".into(),
@@ -105,7 +114,7 @@ impl BitcoinUTXOCollector {
             })?;
 
             // Preserve the actual locking script of the previous output.
-            // This is required later to validate the input signature.
+            // Signing later validates against this original script.
             let previous_output_script =
                 observed_output.script_pubkey.clone();
 
@@ -154,12 +163,12 @@ impl BitcoinUTXOCollector {
 
         if inputs.is_empty() {
             return Err(SettlementError::Unsupported(
-                "observed transaction has no authorized spendable outputs",
+                "authorized observation has no eligible spendable outputs",
             ));
         }
 
         // ---------------------------------------------------------
-        // Build ONE destination output for the selected UTXOs.
+        // Build ONE destination output for all collected UTXOs.
         // ---------------------------------------------------------
 
         let total_value_sat = u64::try_from(total_value).map_err(|_| {
@@ -182,8 +191,8 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        // This is a NEW output, not one of the previous outputs being
-        // spent. Its vout is zero because this transaction has one output.
+        // This is a NEW output, not one of the previous outputs being spent.
+        // Its vout is zero because the consolidated transaction has one output.
         let (mut destination, _) = BitcoinOutput::new(
             manifold,
             0,
@@ -192,8 +201,7 @@ impl BitcoinUTXOCollector {
         );
 
         // Assign the destination locking script here, in the collector.
-        // new_transact() must consume this already-assigned output without
-        // assigning or replacing its scriptPubKey.
+        // new_transact() consumes this already-assigned output unchanged.
         let destination_retained = destination
             .assign(manifold, private_key)
             .map_err(|error| {
