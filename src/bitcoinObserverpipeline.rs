@@ -11,6 +11,7 @@ use qtm_graph::graph::{
 };
 
 use crate::{
+    bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
     bitcoinutxocollector::BitcoinUTXOCollector,
     broadcast::{
@@ -114,12 +115,12 @@ impl BitcoinObservationPipeline {
     /// Authorization states are indexed by the original transaction
     /// output index (vout).
     ///
-    /// The receive EventReceipt is created before collection so that
-    /// the collector can verify the actual previous-output scripts
-    /// against the authoritative QTM signing key.
+    /// The receive EventReceipt is created before collection.
+    /// The collector preserves actual previous-output scripts and
+    /// prepares one assigned consolidation destination output.
     ///
-    /// Returns the materialized settlement, payload, collected value,
-    /// QTM commitment, and current Bitcoin confirmation report.
+    /// Returns the materialized settlement, payload, aggregate input
+    /// value, QTM commitment, and current Bitcoin confirmation report.
     pub fn process(
         &mut self,
         substrate: &str,
@@ -141,7 +142,7 @@ impl BitcoinObservationPipeline {
         }
 
         // ---------------------------------------------------------
-        // Miner submission.
+        // 1. Miner submission.
         // ---------------------------------------------------------
 
         self.miner
@@ -175,7 +176,7 @@ impl BitcoinObservationPipeline {
             })?;
 
         // ---------------------------------------------------------
-        // Exile observation.
+        // 2. Exile observation.
         // ---------------------------------------------------------
 
         let submission_index = {
@@ -205,7 +206,7 @@ impl BitcoinObservationPipeline {
         };
 
         // ---------------------------------------------------------
-        // Receive transition.
+        // 3. Receive transition.
         // ---------------------------------------------------------
 
         let receive = transaction.receive(
@@ -246,11 +247,12 @@ impl BitcoinObservationPipeline {
         })?;
 
         // ---------------------------------------------------------
-        // Authorization-aware Bitcoin input collection.
+        // 4. Collect authorized inputs and assigned destination.
         // ---------------------------------------------------------
 
         let (
             bitcoin_inputs,
+            bitcoin_outputs,
             total_value_sat,
             depth,
         ) = self.utxo.collect(
@@ -263,7 +265,7 @@ impl BitcoinObservationPipeline {
         event_receipt.event.depth = depth;
 
         // ---------------------------------------------------------
-        // Settlement materialization and persistence.
+        // 5. Materialize and persist the settlement.
         // ---------------------------------------------------------
 
         let Some((
@@ -274,6 +276,7 @@ impl BitcoinObservationPipeline {
         )) = self.advance_materialize(
             substrate,
             bitcoin_inputs,
+            bitcoin_outputs,
             total_value_sat,
             event_receipt,
             observed,
@@ -292,7 +295,10 @@ impl BitcoinObservationPipeline {
         )))
     }
 
-    /// Collect authorized inputs using the supplied EventReceipt.
+    /// Collect authorized inputs and prepare the consolidation output.
+    ///
+    /// The output is assigned here and must be consumed unchanged by
+    /// settlement materialization.
     #[inline(always)]
     pub fn bitcoin_inputs(
         &mut self,
@@ -302,6 +308,7 @@ impl BitcoinObservationPipeline {
     ) -> Result<
         (
             Vec<BitcoinInput>,
+            Vec<BitcoinOutput>,
             u128,
             Depth,
         ),
@@ -319,6 +326,7 @@ impl BitcoinObservationPipeline {
         &mut self,
         substrate: &str,
         bitcoin_inputs: Vec<BitcoinInput>,
+        bitcoin_outputs: Vec<BitcoinOutput>,
         total_value_sat: u128,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
@@ -342,12 +350,30 @@ impl BitcoinObservationPipeline {
             ));
         }
 
+        if bitcoin_outputs.len() != 1 {
+            return Err(SettlementError::Backend(format!(
+                "consolidation requires exactly one assigned destination output; received {}",
+                bitcoin_outputs.len(),
+            )));
+        }
+
+        let destination = &bitcoin_outputs[0];
+
+        if destination.script_pubkey.is_empty() {
+            return Err(SettlementError::Backend(
+                "consolidation destination has no assigned scriptPubKey".into(),
+            ));
+        }
+
         // ---------------------------------------------------------
-        // Materialize using the actual collected inputs.
+        // Materialize using the collector's actual inputs and
+        // preassigned consolidation output.
         //
-        // Signing must happen against the actual previous outputs.
-        // Do not install derive_p2wpkh_witness() here: that helper
-        // produces an unsigned witness template, not a signature.
+        // The settlement layer must pass bitcoin_outputs through to
+        // ObservedBitcoinTransaction::new_transact().
+        //
+        // Signing must validate each actual previous-output script.
+        // The destination output must not be reassigned in new_transact.
         // ---------------------------------------------------------
 
         let (
@@ -357,6 +383,7 @@ impl BitcoinObservationPipeline {
         ) = SettlementEngine::new(substrate).process(
             event_receipt,
             bitcoin_inputs,
+            bitcoin_outputs,
             observed,
             submission,
         )?;
@@ -386,13 +413,15 @@ impl BitcoinObservationPipeline {
         )?;
 
         println!(
-            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} total_value_sat={} txid={} confirmations={}",
+            "bitcoin_pipeline=materialized substrate={} activation={} network={} submission={} inputs={} outputs={} total_value_sat={} destination_value_sat={} txid={} confirmations={}",
             substrate,
             self.activation,
             self.network,
             submission,
             payload.input_count(),
+            payload.output_count(),
             total_value_sat,
+            destination.value,
             finalized.txid(),
             confirmations.confirmations,
         );
