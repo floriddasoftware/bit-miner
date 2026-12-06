@@ -1,4 +1,3 @@
-
 use bitcoin::{
     Amount,
     ScriptBuf,
