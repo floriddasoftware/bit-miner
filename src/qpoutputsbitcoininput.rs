@@ -1,3 +1,4 @@
+
 use std::{
     error::Error,
     fmt,
@@ -11,9 +12,6 @@ use bitcoin::{
         Secp256k1,
         SecretKey,
     },
-    sighash::SighashCache,
-    Amount,
-    EcdsaSighashType,
     OutPoint,
     PublicKey,
     ScriptBuf,
@@ -38,7 +36,6 @@ use crate::{
         SIGHASH_ALL,
     },
 };
-use bitcoin::hashes::hash160;
 
 #[derive(Debug)]
 pub enum SigningError {
@@ -258,7 +255,6 @@ impl BitcoinInput {
         )
     }
 
-
     pub fn sign(
         &mut self,
         manifold: &QuantPerm,
@@ -268,8 +264,6 @@ impl BitcoinInput {
         output_value: u64,
         output_script: &ScriptBuf,
     ) -> Result<Retain, SigningError> {
-        use bitcoin::hashes::Hash;
-
         let transaction_input =
             transaction.input.get(input_index).ok_or(
                 SigningError::InputIndexOutOfRange {
@@ -401,7 +395,7 @@ impl BitcoinInput {
 
         Ok(retained)
     }
-
+} // Closes impl BitcoinInput.
 
 impl PayloadComponent for BitcoinInput {
     #[inline(always)]
