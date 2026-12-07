@@ -495,17 +495,22 @@ pub async fn refresh(
     // Process the observation exactly once.
     // -------------------------------------------------------------
 
-    let Some((
-        finalized,
-        payload,
-        total_value_sat,
-        commitment,
+     let submission_index = usize::try_from(submission)
+        .map_err(|error| {
+            fail(format!(
+                "submission ordinal cannot be represented as usize: {error}"
+            ))
+        })?;
+
+    let Some((finalized,payload,
+        total_value_sat,commitment,
         confirmations,
     )) = pipeline.process(
         substrate,
         observed,
         flow,
         authorization_states,
+        submission_index,
     )?
     else {
         return Ok(None);
