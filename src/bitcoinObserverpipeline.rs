@@ -319,7 +319,7 @@ impl BitcoinObservationPipeline {
             mut payload,
             signing_receipt,
         ) = ObservedBitcoinTransaction::new_transact(
-            &event_receipt,
+            event_receipt,
             bitcoin_inputs,
             bitcoin_outputs,
             source.clone(),
