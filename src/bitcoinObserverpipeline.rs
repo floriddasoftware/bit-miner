@@ -165,9 +165,8 @@ impl BitcoinObservationPipeline {
             EventReceipt::new(event, SettlementState::Pending, locked)
                 .map_err(|error| SettlementError::Backend(error.to_string()))?;
 
-        // The collector now returns the complete Bitcoin transaction
-        // and its total value. It does not consume the QTM event receipt.
-        let (bitcoin_transaction, total_value_sat) =
+        // Collect the canonical transaction, aggregate value, and payload.
+        let (bitcoin_transaction, total_value_sat, payload) =
             self.utxo.collect(&observed, authorization_states)?;
 
         let Some((finalized, total_value_sat, confirmations)) =
@@ -175,6 +174,7 @@ impl BitcoinObservationPipeline {
                 substrate,
                 bitcoin_transaction,
                 total_value_sat,
+                payload,
                 event_receipt,
                 observed,
                 submission,
@@ -191,16 +191,20 @@ impl BitcoinObservationPipeline {
         )))
     }
 
-    /// Collects the complete observed Bitcoin transaction and its total value.
+    /// Collects the complete observed Bitcoin transaction, aggregate output
+    /// value, and its corresponding BitcoinPayload.
     ///
-    /// The collector contract is:
-    /// `Result<(bitcoin::Transaction, u128), SettlementError>`.
+    /// Collector contract:
+    /// `Result<(Transaction, u128, BitcoinPayload), SettlementError>`.
     #[inline(always)]
     pub fn bitcoin_transaction(
         &self,
         observed: &ObservedBitcoinTransaction,
         authorization_states: &[AuthorizationState],
-    ) -> Result<(bitcoin::Transaction, u128), SettlementError> {
+    ) -> Result<
+        (bitcoin::Transaction, u128, BitcoinPayload),
+        SettlementError,
+    > {
         self.utxo.collect(observed, authorization_states)
     }
 
@@ -209,6 +213,7 @@ impl BitcoinObservationPipeline {
         substrate: &str,
         bitcoin_transaction: bitcoin::Transaction,
         total_value_sat: u128,
+        payload: BitcoinPayload,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
         submission: usize,
@@ -248,8 +253,26 @@ impl BitcoinObservationPipeline {
             ));
         }
 
-        // Keep the collector's complete transaction as the canonical
-        // transaction. Do not rebuild, consolidate, or rewrite its flow.
+        // Ensure the collector payload represents every transaction input
+        // and output, without dropping or adding components.
+        if payload.input_count() != bitcoin_transaction.input.len() {
+            return Err(SettlementError::Backend(format!(
+                "Bitcoin payload input count mismatch: transaction={} payload={}",
+                bitcoin_transaction.input.len(),
+                payload.input_count(),
+            )));
+        }
+
+        if payload.output_count() != bitcoin_transaction.output.len() {
+            return Err(SettlementError::Backend(format!(
+                "Bitcoin payload output count mismatch: transaction={} payload={}",
+                bitcoin_transaction.output.len(),
+                payload.output_count(),
+            )));
+        }
+
+        // Keep the collector's complete transaction canonical.
+        // Do not rebuild, consolidate, filter, or rewrite its flow.
         let txid = bitcoin_transaction.compute_txid();
         let wtxid = bitcoin_transaction.compute_wtxid();
 
@@ -272,14 +295,13 @@ impl BitcoinObservationPipeline {
             script_sig,
         );
 
-        // The collector's new return type contains a raw Bitcoin transaction
-        // and total value, not a BitcoinPayload. Do not fabricate semantic
-        // BitcoinInput metadata from raw transaction inputs.
+        // Preserve the collector-generated payload with the finalized
+        // canonical transaction.
         let finalized = FinalizedSettlement::new(
             Some(settlement_receipt),
             bitcoin_transaction,
             Some(observed.source),
-            None,
+            Some(payload),
             Some(submission),
         );
 
@@ -317,13 +339,15 @@ impl BitcoinObservationPipeline {
         let confirmations = ConfirmationReport::pending(txid);
 
         println!(
-            "bitcoin_pipeline=queued substrate={} activation={} network={} submission={} inputs={} outputs={} total_value_sat={} txid={} wtxid={} relay=queued confirmations={}",
+            "bitcoin_pipeline=queued substrate={} activation={} network={} submission={} inputs={} outputs={} payload_inputs={} payload_outputs={} total_value_sat={} txid={} wtxid={} relay=queued confirmations={}",
             substrate,
             self.activation,
             self.network,
             submission,
             finalized.transaction.input.len(),
             finalized.transaction.output.len(),
+            finalized.payload.as_ref().map_or(0, |payload| payload.input_count()),
+            finalized.payload.as_ref().map_or(0, |payload| payload.output_count()),
             total_value_sat,
             txid,
             wtxid,
