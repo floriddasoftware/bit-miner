@@ -1,7 +1,10 @@
 use bitcoin::Transaction;
 
 use crate::{
+    bitcoinoutputqpinput::BitcoinOutput,
+    bitcoinpayload::BitcoinPayload,
     observebitcointransaction::ObservedBitcoinTransaction,
+    qpoutputsbitcoininput::BitcoinInput,
     settlement::SettlementError,
     sharedtypes::AuthorizationState,
 };
@@ -19,7 +22,7 @@ impl BitcoinUTXOCollector {
         &self,
         observed: &ObservedBitcoinTransaction,
         authorization_states: &[AuthorizationState],
-    ) -> Result<(Transaction, u128), SettlementError> {
+    ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
         // Validate the exact observed blockchain transaction.
@@ -40,8 +43,7 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        // Collect the exact aggregate output value without filtering
-        // or modifying any transaction outputs.
+        // Collect the exact aggregate output value.
         let total_output_value = transaction
             .output
             .iter()
@@ -54,19 +56,56 @@ impl BitcoinUTXOCollector {
                 )
             })?;
 
+        // Preserve every original transaction input as a BitcoinInput.
+        let inputs = transaction
+            .input
+            .iter()
+            .cloned()
+            .map(BitcoinInput::new)
+            .collect::<Vec<_>>();
+
+        // Preserve every original transaction output as a BitcoinOutput.
+        let outputs = transaction
+            .output
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let vout = u32::try_from(index).map_err(|_| {
+                    SettlementError::Backend(
+                        "Bitcoin output index exceeds u32".into(),
+                    )
+                })?;
+
+                Ok(BitcoinOutput {
+                    vout,
+                    value: output.value.to_sat(),
+                    script_pubkey: output.script_pubkey.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, SettlementError>>()?;
+
+        // Construct the payload from the exact transaction components.
+        let payload = BitcoinPayload::new(inputs, outputs);
+
         // Preserve the complete original Bitcoin transaction.
-        // No input or output reconstruction or mutation.
         let collected_transaction = transaction.clone();
 
         println!(
             "bitcoin_transaction_collector=complete \
-             txid={} inputs={} outputs={} total_output_value_sat={}",
+             txid={} inputs={} outputs={} total_output_value_sat={} \
+             payload_inputs={} payload_outputs={}",
             observed.txid,
             collected_transaction.input.len(),
             collected_transaction.output.len(),
             total_output_value,
+            payload.input_count(),
+            payload.output_count(),
         );
 
-        Ok((collected_transaction, total_output_value))
+        Ok((
+            collected_transaction,
+            total_output_value,
+            payload,
+        ))
     }
 }
