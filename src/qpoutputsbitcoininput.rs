@@ -192,8 +192,6 @@ impl BitcoinInput {
         (retained, input)
     }
 
-    /// Signs this input using the provided private key and BIP-143
-    /// P2WPKH signature hash.
     pub fn sign(
         &mut self,
         private_key: [u8; 32],
@@ -209,9 +207,6 @@ impl BitcoinInput {
         self.sign_with_secret(tx, input_index, sighash_type, &secret_key)
     }
 
-    /// Signs this input using the QP event coordinate as the private key.
-    /// Copies the resulting script_sig and witness back onto this input and
-    /// returns the retained depth metric.
     pub fn sign_with_event(
         &mut self,
         event_receipt: &EventReceipt,
@@ -228,12 +223,13 @@ impl BitcoinInput {
 
         self.sign_with_secret(tx, input_index, sighash_type, &secret_key)?;
 
+        let input_count = tx.input.len();
         let transaction_input = tx
             .input
             .get(input_index)
             .ok_or(SigningError::InputIndexOutOfRange {
                 index: input_index,
-                input_count: tx.input.len(),
+                input_count,
             })?;
 
         self.script_sig = transaction_input.script_sig.clone();
@@ -252,12 +248,13 @@ impl BitcoinInput {
         sighash_type: EcdsaSighashType,
         secret_key: &SecretKey,
     ) -> Result<(), SigningError> {
+        let input_count = tx.input.len();
         let transaction_input = tx
             .input
             .get(input_index)
             .ok_or(SigningError::InputIndexOutOfRange {
                 index: input_index,
-                input_count: tx.input.len(),
+                input_count,
             })?;
 
         if transaction_input.previous_output != self.previous_output {
@@ -314,7 +311,7 @@ impl BitcoinInput {
             .get_mut(input_index)
             .ok_or(SigningError::InputIndexOutOfRange {
                 index: input_index,
-                input_count: tx.input.len(),
+                input_count,
             })?;
 
         transaction_input.script_sig = ScriptBuf::new();
