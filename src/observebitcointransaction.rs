@@ -1,8 +1,11 @@
 use bitcoin::{
     Amount,
+    OutPoint,
     ScriptBuf,
+    Sequence,
     TxIn,
     Txid,
+    Witness,
 };
 
 use qp_hd::qp44::QP44Event;
@@ -404,7 +407,7 @@ impl ObservedBitcoinTransaction {
                 previous_output: input.previous_output,
                 script_sig: ScriptBuf::new(),
                 sequence: input.sequence,
-                witness: bitcoin::Witness::new(),
+                witness: Witness::new(),
             })
             .collect::<Vec<_>>();
 
@@ -642,4 +645,184 @@ impl ObservedBitcoinTransaction {
             materialized_receipt,
         ))
     }
+
+    /// Calculate the number of Bitcoin halvings at a block height.
+    #[inline(always)]
+    pub const fn halving_count(block_height: u64) -> u64 {
+        block_height / HALVING_INTERVAL
+    }
+
+    /// Calculate the Bitcoin block subsidy in satoshis.
+    ///
+    /// Initial subsidy: 50 BTC.
+    /// Halving interval: 210,000 blocks.
+    /// Subsidy becomes zero after 64 halvings.
+    #[inline(always)]
+    pub const fn block_subsidy_sat(block_height: u64) -> u64 {
+        let halvings = Self::halving_count(block_height);
+
+        if halvings >= 64 {
+            0
+        } else {
+            INITIAL_BLOCK_SUBSIDY_SAT >> halvings
+        }
+    }
+
+    /// Calculate the maximum claimable coinbase amount.
+    ///
+    /// Coinbase amount = block subsidy + included transaction fees.
+    #[inline]
+    pub fn coinbase_amount_sat(
+        block_height: u64,
+        total_fees_sat: u64,
+    ) -> ObservationResult<u64> {
+        let subsidy = Self::block_subsidy_sat(block_height);
+
+        let amount = subsidy
+            .checked_add(total_fees_sat)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Bitcoin coinbase amount overflow",
+                )
+            })?;
+
+        if amount > MAX_MONEY_SAT {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Bitcoin coinbase amount exceeds MAX_MONEY",
+                )
+                .into(),
+            );
+        }
+
+        Ok(amount)
+    }
+
+    /// Construct a Bitcoin coinbase transaction.
+    ///
+    /// Coinbase properties:
+    /// - Previous outpoint: null.
+    /// - Exactly one input.
+    /// - Previous output script: none.
+    /// - scriptSig: supplied coinbase data.
+    /// - Output scriptPubKey: miner's payout script.
+    /// - Output value: block subsidy + transaction fees.
+    ///
+    /// The supplied coinbase script must satisfy the
+    /// Bitcoin consensus length requirement (2..=100 bytes).
+    #[inline]
+    pub fn new_coinbase_transaction(
+        block_height: u64,
+        total_fees_sat: u64,
+        miner_script_pubkey: ScriptBuf,
+        coinbase_script: ScriptBuf,
+        source: BitcoinObservationSource,
+    ) -> ObservationResult<Self> {
+        // ---------------------------------------------------------
+        // 1. Validate coinbase script.
+        // ---------------------------------------------------------
+
+        let script_len = coinbase_script.len();
+
+        if !(2..=100).contains(&script_len) {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Coinbase scriptSig must contain 2..=100 bytes; received {}",
+                        script_len,
+                    ),
+                )
+                .into(),
+            );
+        }
+
+        // ---------------------------------------------------------
+        // 2. Validate miner payout script.
+        // ---------------------------------------------------------
+
+        if miner_script_pubkey.is_empty() {
+            return Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Miner scriptPubKey cannot be empty",
+                )
+                .into(),
+            );
+        }
+
+        // ---------------------------------------------------------
+        // 3. Calculate halving and coinbase reward.
+        // ---------------------------------------------------------
+
+        let halvings = Self::halving_count(block_height);
+
+        let subsidy_sat = Self::block_subsidy_sat(block_height);
+
+        let coinbase_value_sat = Self::coinbase_amount_sat(
+            block_height,
+            total_fees_sat,
+        )?;
+
+        // ---------------------------------------------------------
+        // 4. Assign miner payout output.
+        // ---------------------------------------------------------
+
+        let outputs = vec![
+            bitcoin::TxOut {
+                value: Amount::from_sat(coinbase_value_sat),
+                script_pubkey: miner_script_pubkey,
+            },
+        ];
+
+        // ---------------------------------------------------------
+        // 5. Construct coinbase input.
+        // ---------------------------------------------------------
+
+        let transaction = bitcoin::Transaction {
+            version: bitcoin::transaction::Version(1),
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: coinbase_script,
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                },
+            ],
+            output: outputs,
+        };
+
+        // ---------------------------------------------------------
+        // 6. Log reward accounting.
+        // ---------------------------------------------------------
+
+        eprintln!(
+            "[bitcoin-coinbase] height={} halvings={} subsidy_sat={} fees_sat={} coinbase_sat={} miner_script={}",
+            block_height,
+            halvings,
+            subsidy_sat,
+            total_fees_sat,
+            coinbase_value_sat,
+            hex::encode(
+                transaction.output[0].script_pubkey.as_bytes()
+            ),
+        );
+
+        // ---------------------------------------------------------
+        // 7. Return observed Bitcoin transaction.
+        // ---------------------------------------------------------
+
+        Ok(Self::from_observedtransaction(
+            transaction,
+            source,
+        ))
+    }
 }
+
+/// Bitcoin consensus reward constants.
+const INITIAL_BLOCK_SUBSIDY_SAT: u64 = 5_000_000_000;
+const HALVING_INTERVAL: u64 = 210_000;
+const MAX_MONEY_SAT: u64 = 2_100_000_000_000_000;
