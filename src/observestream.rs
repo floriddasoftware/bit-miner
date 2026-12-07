@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use bitcoin::Txid;
+use bitcoin::{Transaction, Txid};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -22,6 +22,7 @@ use tokio_tungstenite::{
 use qp_hd::{
     commands::{
         load_budget,
+        persist_input,
         persist_outputs,
         persist_psbt,
         persist_wirepackets,
@@ -85,7 +86,7 @@ impl BitcoinObservationSource {
 
 #[derive(Clone, Debug)]
 pub enum BitcoinObservation {
-    Transaction(bitcoin::Transaction),
+    Transaction(Transaction),
 }
 
 impl BitcoinObservation {
@@ -161,6 +162,7 @@ impl MempoolSpaceStream {
             if let Some(observation) = self.pending.pop_front() {
                 return Ok(observation);
             }
+
             self.fill().await?;
         }
     }
@@ -185,6 +187,7 @@ impl MempoolSpaceStream {
 
         Ok(refresh(
             pipeline,
+            &self.client,
             substrate,
             observed,
             flow,
@@ -295,14 +298,14 @@ fn added<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
 #[inline(always)]
 fn decode_hex_transaction(
     hex_tx: &str,
-) -> ObservationResult<bitcoin::Transaction> {
+) -> ObservationResult<Transaction> {
     Ok(bitcoin::consensus::deserialize(&hex::decode(hex_tx)?)?)
 }
 
 async fn fetch_decode(
     client: &reqwest::Client,
     url: String,
-) -> ObservationResult<bitcoin::Transaction> {
+) -> ObservationResult<Transaction> {
     let raw = client
         .get(url)
         .send()
@@ -312,6 +315,55 @@ async fn fetch_decode(
         .await?;
 
     Ok(bitcoin::consensus::deserialize(&raw)?)
+}
+
+/// Resolve the value of an input's referenced previous transaction output.
+///
+/// The outpoint identifies the previous transaction and output index.
+/// The actual amount is stored in that previous transaction's TxOut.
+async fn resolve_input_value(
+    client: &reqwest::Client,
+    txid: Txid,
+    vout: u32,
+    cache: &mut HashMap<Txid, Transaction>,
+) -> Result<u64, SettlementError> {
+    if !cache.contains_key(&txid) {
+        let previous = fetch_decode(
+            client,
+            format!("{MEMPOOL_SPACE_API}/tx/{txid}/raw"),
+        )
+        .await
+        .map_err(|error| {
+            fail(format!(
+                "mempool.space previous transaction lookup failed: txid={txid}: {error}"
+            ))
+        })?;
+
+        let actual_txid = previous.compute_txid();
+
+        if actual_txid != txid {
+            return Err(fail(format!(
+                "previous transaction ID mismatch: requested={txid} returned={actual_txid}"
+            )));
+        }
+
+        cache.insert(txid, previous);
+    }
+
+    let previous = cache
+        .get(&txid)
+        .ok_or_else(|| fail("previous transaction cache entry missing"))?;
+
+    let output = previous
+        .output
+        .get(vout as usize)
+        .ok_or_else(|| {
+            fail(format!(
+                "previous output index not found: txid={txid} vout={vout}"
+            ))
+        })?;
+
+    Ok(output.value.to_sat())
 }
 
 #[inline(always)]
@@ -395,10 +447,12 @@ fn next_persisted_submission(
     Ok(next)
 }
 
-/// Process one observation, persist its canonical transaction, payload
-/// outputs and WirePackets, then hand the packets to the QTM broadcaster.
+/// Process one observation, resolve and persist input prevouts,
+/// persist the canonical transaction, outputs and WirePackets,
+/// then hand the packets to the QTM broadcaster.
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
+    mempool_client: &reqwest::Client,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
     flow: CapturedFlow,
@@ -469,8 +523,57 @@ pub async fn refresh(
         confirmations.confirmations,
     );
 
-    // The serialized transaction is the canonical persistence of all
-    // transaction inputs. No prevout lookup or fabricated input value.
+    // Resolve each input's referenced previous output and persist
+    // the actual previous-output amount in satoshis.
+    let mut previous_transactions = HashMap::<Txid, Transaction>::new();
+    let mut total_input_value_sat = 0u64;
+
+    for (input_index, input) in tx.input.iter().enumerate() {
+        let outpoint = input.previous_output;
+
+        let value = resolve_input_value(
+            mempool_client,
+            outpoint.txid,
+            outpoint.vout,
+            &mut previous_transactions,
+        )
+        .await?;
+
+        total_input_value_sat = total_input_value_sat
+            .checked_add(value)
+            .ok_or_else(|| fail("input value total overflow"))?;
+
+        let witness = input
+            .witness
+            .iter()
+            .map(|item| item.to_vec())
+            .collect::<Vec<_>>();
+
+        persist_input(
+            substrate,
+            activation,
+            &network,
+            submission,
+            input_index,
+            &outpoint.txid.to_string(),
+            outpoint.vout,
+            value,
+            input.script_sig.as_bytes(),
+            &witness,
+            input.sequence.to_consensus_u32(),
+        )
+        .map_err(|error| {
+            fail(format!(
+                "input persistence failed: submission={submission} input={input_index}: {error}"
+            ))
+        })?;
+    }
+
+    println!(
+        "bitcoin_inputs=resolved submission={submission} inputs={} total_input_value_sat={total_input_value_sat}",
+        tx.input.len(),
+    );
+
     let transaction_bytes = bitcoin::consensus::serialize(tx);
 
     persist_psbt(
@@ -551,8 +654,8 @@ pub async fn refresh(
         )));
     }
 
-    // Handover the generated QTM packets; Bitcoin relay is handled by
-    // the pipeline's separate Electrum service.
+    // Handover the generated QTM packets; Bitcoin relay remains
+    // the pipeline's separate Electrum responsibility.
     for packet in generated.iter().cloned() {
         pipeline.miner().broadcaster.publish(packet);
     }
