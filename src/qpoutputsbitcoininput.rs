@@ -277,22 +277,23 @@ impl BitcoinInput {
             });
         }
 
-        let script_code = ScriptBuf::new_p2pkh(&pubkey.pubkey_hash());
+    let previous_output_script =
+    ScriptBuf::new_p2wpkh(&compressed_pubkey.wpubkey_hash());
 
-        let sighash = {
-            let mut sighash_cache = SighashCache::new(&*tx);
+  let sighash = {
+    let mut sighash_cache = SighashCache::new(&*tx);
 
-            sighash_cache
-                .p2wpkh_signature_hash(
-                    input_index,
-                    &script_code,
-                    Amount::from_sat(self.value),
-                    sighash_type,
-                )
-                .map_err(|error| {
-                    SigningError::Sighash(error.to_string())
-                })?
-        };
+    sighash_cache
+        .p2wpkh_signature_hash(
+            input_index,
+            &previous_output_script,
+            Amount::from_sat(self.value),
+            sighash_type,
+        )
+        .map_err(|error| {
+            SigningError::Sighash(error.to_string())
+        })?
+  };
 
         let message = Message::from_digest(sighash.to_byte_array());
         let signature = secp.sign_ecdsa(&message, secret_key);
