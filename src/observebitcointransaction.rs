@@ -60,17 +60,7 @@ impl ObservedBitcoinTransaction {
         self.coinbase
     }
 
-    /// Wrap an externally observed Bitcoin transaction.
-    ///
-    /// This is an observation-only operation.
-    ///
-    /// It does not:
-    /// - Sign transaction inputs.
-    /// - Sign transaction outputs.
-    /// - Assign new destination scripts.
-    /// - Modify transaction values.
-    ///
-    /// The transaction is preserved exactly as received.
+    /// Wrap an externally observed transaction without modification.
     #[inline(always)]
     pub fn from_observedtransaction(
         transaction: bitcoin::Transaction,
@@ -93,12 +83,10 @@ impl ObservedBitcoinTransaction {
         }
     }
 
-    /// Wrap and validate a finalized miner-created transaction.
+    /// Wrap a finalized transaction and retain its QTM metadata.
     ///
-    /// The finalized transaction must exactly match the transaction
-    /// contained in FinalizedSettlement, including witness data.
-    ///
-    /// Signing must already have been completed by the pipeline.
+    /// The supplied transaction must exactly match the finalized
+    /// transaction, including witness data.
     #[inline(always)]
     pub fn from_settlementtransaction(
         transaction: bitcoin::Transaction,
@@ -142,19 +130,15 @@ impl ObservedBitcoinTransaction {
                 )
             })?;
 
-        let supplied_bytes =
-            bitcoin::consensus::encode::serialize(&transaction);
-
-        let finalized_bytes =
-            bitcoin::consensus::encode::serialize(
+        if bitcoin::consensus::encode::serialize(&transaction)
+            != bitcoin::consensus::encode::serialize(
                 &finalizedsettlement.transaction,
-            );
-
-        if supplied_bytes != finalized_bytes {
+            )
+        {
             return Err(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "Transaction does not exactly match finalized settlement",
+                    "Transaction does not match finalized settlement",
                 )
                 .into(),
             );
@@ -172,9 +156,7 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Payload replay mass exceeds supported range: {error}"
-                ),
+                format!("Payload replay mass exceeds supported range: {error}"),
             )
         })?;
 
@@ -187,9 +169,7 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Retained fee quantity exceeds supported range: {error}"
-                ),
+                format!("Retained fee quantity exceeds supported range: {error}"),
             )
         })?;
 
@@ -208,20 +188,6 @@ impl ObservedBitcoinTransaction {
     }
 
     /// Construct a transaction from the authentic event receipt.
-    ///
-    /// This function materializes the transaction only.
-    ///
-    /// Input authorization is deliberately delegated to
-    /// BitcoinObservationPipeline.
-    ///
-    /// Output materialization:
-    ///     Amount + scriptPubKey
-    ///
-    /// Input materialization:
-    ///     OutPoint + empty scriptSig + empty Witness
-    ///
-    /// The collector owns destination output assignment.
-    /// This function never replaces its assigned scriptPubKey.
     #[inline(always)]
     pub fn new_transaction(
         event_receipt: EventReceipt,
@@ -243,27 +209,11 @@ impl ObservedBitcoinTransaction {
         )
     }
 
-    /// Materialize an unsigned Bitcoin consolidation transaction.
+    /// Materialize the collector payload without resolving or signing
+    /// transaction inputs.
     ///
-    /// Ownership sequence:
-    ///
-    /// 1. Move the authentic Heritage into Direction.
-    /// 2. Preserve the collector-assigned destination output.
-    /// 3. Construct transaction inputs with empty unlocking data.
-    /// 4. Construct transaction outputs using their assigned values
-    ///    and scriptPubKeys.
-    /// 5. Validate transaction value accounting.
-    /// 6. Recover the original Heritage into EventReceipt.
-    /// 7. Return the materialized transaction and payload.
-    ///
-    /// IMPORTANT:
-    ///
-    /// This function does not sign BitcoinInput.
-    /// This function does not sign BitcoinOutput.
-    ///
-    /// The pipeline performs input authorization before settlement.
-    ///
-    /// No Heritage or Direction is cloned.
+    /// Inputs are preserved as supplied TxIn values.
+    /// Outputs retain their collector-assigned values and scripts.
     #[inline]
     pub fn new_transact(
         event_receipt: EventReceipt,
@@ -286,10 +236,6 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // ---------------------------------------------------------
-        // 1. Validate the collector-assigned destination.
-        // ---------------------------------------------------------
-
         if outputs.len() != 1 {
             return Err(
                 std::io::Error::new(
@@ -303,21 +249,13 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        let destination = outputs.first().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Consolidation destination output is missing",
-            )
-        })?;
+        let destination = &outputs[0];
 
         if destination.vout != 0 {
             return Err(
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Single consolidation output must use vout 0; received {}",
-                        destination.vout,
-                    ),
+                    "Single consolidation output must use vout 0",
                 )
                 .into(),
             );
@@ -343,10 +281,6 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // ---------------------------------------------------------
-        // 2. Transfer authentic Heritage into Direction.
-        // ---------------------------------------------------------
-
         let EventReceipt {
             event,
             state,
@@ -364,18 +298,9 @@ impl ObservedBitcoinTransaction {
             Direction::from_heritage(heritage, Scale::Global);
 
         let heritage = direction.heritage();
-
         let transition_delta = heritage.transition.delta;
 
-        // The collector's outputs are preserved unchanged.
-        let payload = BitcoinPayload::new(
-            inputs,
-            outputs,
-        );
-
-        // ---------------------------------------------------------
-        // 3. Calculate replay mass.
-        // ---------------------------------------------------------
+        let payload = BitcoinPayload::new(inputs, outputs);
 
         let replay_mass = u64::try_from(
             payload.replay_mass(&heritage.state),
@@ -383,46 +308,17 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Payload replay mass exceeds supported range: {error}"
-                ),
+                format!("Payload replay mass exceeds supported range: {error}"),
             )
         })?;
 
-        // ---------------------------------------------------------
-        // 4. Materialize transaction inputs.
-        // ---------------------------------------------------------
-
-        // These are spending inputs.
-        //
-        // They reference existing UTXOs, but have not yet been
-        // authorized by the pipeline.
-        //
-        // No private-key operation occurs here.
-
+        // Preserve the complete collector input.
+        // No prevout lookup, value inference, or signing occurs here.
         let transaction_inputs = payload
             .inputs
             .iter()
-            .map(|input| TxIn {
-                previous_output: input.previous_output,
-                script_sig: ScriptBuf::new(),
-                sequence: input.sequence,
-                witness: Witness::new(),
-            })
-            .collect::<Vec<_>>();
-
-        // ---------------------------------------------------------
-        // 5. Materialize transaction outputs.
-        // ---------------------------------------------------------
-
-        // An output is simply:
-        //
-        //     Amount::from_sat(value)
-        //     script_pubkey
-        //
-        // It does not need a signing operation.
-        //
-        // The collector has already assigned its destination.
+            .map(|input| input.txin.clone())
+            .collect::<Vec<TxIn>>();
 
         let transaction_outputs = payload
             .outputs
@@ -432,80 +328,6 @@ impl ObservedBitcoinTransaction {
                 script_pubkey: output.script_pubkey.clone(),
             })
             .collect::<Vec<_>>();
-
-        // ---------------------------------------------------------
-        // 6. Calculate input and output values.
-        // ---------------------------------------------------------
-
-        let input_value = payload
-            .inputs
-            .iter()
-            .try_fold(0u64, |total, input| {
-                total.checked_add(input.value)
-            })
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Materialized input value overflow",
-                )
-            })?;
-
-        let output_value = transaction_outputs
-            .iter()
-            .try_fold(0u64, |total, output| {
-                total.checked_add(output.value.to_sat())
-            })
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Materialized output value overflow",
-                )
-            })?;
-
-        let actual_fee =
-            input_value.checked_sub(output_value).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Materialized outputs exceed input value",
-                )
-            })?;
-
-        // ---------------------------------------------------------
-        // 7. Validate collector replay-fee accounting.
-        // ---------------------------------------------------------
-
-        let expected_fee = payload
-            .inputs
-            .iter()
-            .try_fold(0u64, |total, input| {
-                total.checked_add(
-                    BitcoinPayload::replay_sat(input.value),
-                )
-            })
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Aggregate replay fee overflow",
-                )
-            })?;
-
-        if actual_fee != expected_fee {
-            return Err(
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "Consolidation fee mismatch: expected={} sat actual={} sat",
-                        expected_fee,
-                        actual_fee,
-                    ),
-                )
-                .into(),
-            );
-        }
-
-        // ---------------------------------------------------------
-        // 8. Construct the unsigned transaction.
-        // ---------------------------------------------------------
 
         let transaction = bitcoin::Transaction {
             version: bitcoin::transaction::Version(1),
@@ -517,27 +339,21 @@ impl ObservedBitcoinTransaction {
         let txid = transaction.compute_txid();
 
         eprintln!(
-            "[bitcoin-materialized] txid={} inputs={} outputs={} input_value_sat={} output_value_sat={} fee_sat={} destination_script={}",
+            "[bitcoin-materialized] txid={} inputs={} outputs={} replay_mass={} destination_script={}",
             txid,
             transaction.input.len(),
             transaction.output.len(),
-            input_value,
-            output_value,
-            actual_fee,
+            replay_mass,
             hex::encode(
                 transaction.output[0].script_pubkey.as_bytes()
             ),
         );
 
-        // ---------------------------------------------------------
-        // 9. Verify output materialization.
-        // ---------------------------------------------------------
-
+        // Verify that the collector's output was preserved.
         let assigned_output = &payload.outputs[0];
         let materialized_output = &transaction.output[0];
 
-        if materialized_output.value.to_sat()
-            != assigned_output.value
+        if materialized_output.value.to_sat() != assigned_output.value
             || materialized_output.script_pubkey
                 != assigned_output.script_pubkey
         {
@@ -550,51 +366,23 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // ---------------------------------------------------------
-        // 10. Verify input materialization.
-        // ---------------------------------------------------------
-
-        for (index, (transaction_input, payload_input)) in
-            transaction
-                .input
-                .iter()
-                .zip(payload.inputs.iter())
-                .enumerate()
+        // Verify that every collector input was preserved.
+        for (index, (transaction_input, payload_input)) in transaction
+            .input
+            .iter()
+            .zip(payload.inputs.iter())
+            .enumerate()
         {
-            if transaction_input.previous_output
-                != payload_input.previous_output
-            {
+            if transaction_input != &payload_input.txin {
                 return Err(
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Materialized outpoint mismatch at input {}",
-                            index,
-                        ),
-                    )
-                    .into(),
-                );
-            }
-
-            if !transaction_input.script_sig.is_empty()
-                || !transaction_input.witness.is_empty()
-            {
-                return Err(
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Materialized input {} must remain unsigned",
-                            index,
-                        ),
+                        format!("Materialized input mismatch at index {index}"),
                     )
                     .into(),
                 );
             }
         }
-
-        // ---------------------------------------------------------
-        // 11. Recover the original EventReceipt.
-        // ---------------------------------------------------------
 
         let materialized_receipt = EventReceipt {
             event: QP44Event {
@@ -607,17 +395,13 @@ impl ObservedBitcoinTransaction {
             script_pubkey,
         };
 
-        // ---------------------------------------------------------
-        // 12. Construct the observed transaction representation.
-        // ---------------------------------------------------------
-
         let observed = Self {
             observation: None,
             source,
             txid,
             coinbase: Self::is_coinbase(&transaction),
             transaction,
-            fee: Some(actual_fee),
+            fee: None,
             weight: Some(replay_mass),
             depends: None,
             template_index: Some(submission),
@@ -625,19 +409,14 @@ impl ObservedBitcoinTransaction {
         };
 
         eprintln!(
-            "[bitcoin-materialized-complete] txid={} coinbase={} inputs={} outputs={} fee_sat={} replay_mass={} submission={} signed=false",
+            "[bitcoin-materialized-complete] txid={} coinbase={} inputs={} outputs={} replay_mass={} submission={}",
             observed.txid,
             observed.coinbase,
             observed.transaction.input.len(),
             observed.transaction.output.len(),
-            actual_fee,
             replay_mass,
             submission,
         );
-
-        // ---------------------------------------------------------
-        // 13. Return materialized transaction and authentic receipt.
-        // ---------------------------------------------------------
 
         Ok((
             observed,
@@ -653,10 +432,6 @@ impl ObservedBitcoinTransaction {
     }
 
     /// Calculate the Bitcoin block subsidy in satoshis.
-    ///
-    /// Initial subsidy: 50 BTC.
-    /// Halving interval: 210,000 blocks.
-    /// Subsidy becomes zero after 64 halvings.
     #[inline(always)]
     pub const fn block_subsidy_sat(block_height: u64) -> u64 {
         let halvings = Self::halving_count(block_height);
@@ -669,16 +444,12 @@ impl ObservedBitcoinTransaction {
     }
 
     /// Calculate the maximum claimable coinbase amount.
-    ///
-    /// Coinbase amount = block subsidy + included transaction fees.
     #[inline]
     pub fn coinbase_amount_sat(
         block_height: u64,
         total_fees_sat: u64,
     ) -> ObservationResult<u64> {
-        let subsidy = Self::block_subsidy_sat(block_height);
-
-        let amount = subsidy
+        let amount = Self::block_subsidy_sat(block_height)
             .checked_add(total_fees_sat)
             .ok_or_else(|| {
                 std::io::Error::new(
@@ -701,17 +472,6 @@ impl ObservedBitcoinTransaction {
     }
 
     /// Construct a Bitcoin coinbase transaction.
-    ///
-    /// Coinbase properties:
-    /// - Previous outpoint: null.
-    /// - Exactly one input.
-    /// - Previous output script: none.
-    /// - scriptSig: supplied coinbase data.
-    /// - Output scriptPubKey: miner's payout script.
-    /// - Output value: block subsidy + transaction fees.
-    ///
-    /// The supplied coinbase script must satisfy the
-    /// Bitcoin consensus length requirement (2..=100 bytes).
     #[inline]
     pub fn new_coinbase_transaction(
         block_height: u64,
@@ -720,10 +480,6 @@ impl ObservedBitcoinTransaction {
         coinbase_script: ScriptBuf,
         source: BitcoinObservationSource,
     ) -> ObservationResult<Self> {
-        // ---------------------------------------------------------
-        // 1. Validate coinbase script.
-        // ---------------------------------------------------------
-
         let script_len = coinbase_script.len();
 
         if !(2..=100).contains(&script_len) {
@@ -739,10 +495,6 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // ---------------------------------------------------------
-        // 2. Validate miner payout script.
-        // ---------------------------------------------------------
-
         if miner_script_pubkey.is_empty() {
             return Err(
                 std::io::Error::new(
@@ -753,33 +505,13 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // ---------------------------------------------------------
-        // 3. Calculate halving and coinbase reward.
-        // ---------------------------------------------------------
-
         let halvings = Self::halving_count(block_height);
-
         let subsidy_sat = Self::block_subsidy_sat(block_height);
 
         let coinbase_value_sat = Self::coinbase_amount_sat(
             block_height,
             total_fees_sat,
         )?;
-
-        // ---------------------------------------------------------
-        // 4. Assign miner payout output.
-        // ---------------------------------------------------------
-
-        let outputs = vec![
-            bitcoin::TxOut {
-                value: Amount::from_sat(coinbase_value_sat),
-                script_pubkey: miner_script_pubkey,
-            },
-        ];
-
-        // ---------------------------------------------------------
-        // 5. Construct coinbase input.
-        // ---------------------------------------------------------
 
         let transaction = bitcoin::Transaction {
             version: bitcoin::transaction::Version(1),
@@ -792,12 +524,13 @@ impl ObservedBitcoinTransaction {
                     witness: Witness::new(),
                 },
             ],
-            output: outputs,
+            output: vec![
+                bitcoin::TxOut {
+                    value: Amount::from_sat(coinbase_value_sat),
+                    script_pubkey: miner_script_pubkey,
+                },
+            ],
         };
-
-        // ---------------------------------------------------------
-        // 6. Log reward accounting.
-        // ---------------------------------------------------------
 
         eprintln!(
             "[bitcoin-coinbase] height={} halvings={} subsidy_sat={} fees_sat={} coinbase_sat={} miner_script={}",
@@ -810,10 +543,6 @@ impl ObservedBitcoinTransaction {
                 transaction.output[0].script_pubkey.as_bytes()
             ),
         );
-
-        // ---------------------------------------------------------
-        // 7. Return observed Bitcoin transaction.
-        // ---------------------------------------------------------
 
         Ok(Self::from_observedtransaction(
             transaction,
