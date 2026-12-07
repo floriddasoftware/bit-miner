@@ -178,39 +178,38 @@ impl MempoolSpaceStream {
         }
     }
 
+    pub async fn stream(
+        &mut self,
+        substrate: &str,
+        pipeline: &mut BitcoinObservationPipeline,
+        flow: Flow,
+    ) -> ObservationResult<PipelineOutcome> {
+        let BitcoinObservation::Transaction(transaction) =
+            self.next_observation().await?;
 
-pub async fn stream(
-    &mut self,
-    substrate: &str,
-    pipeline: &mut BitcoinObservationPipeline,
-    flow: Flow,
-) -> ObservationResult<PipelineOutcome> {
-    let BitcoinObservation::Transaction(transaction) =
-        self.next_observation().await?;
+        let observed =
+            ObservedBitcoinTransaction::from_observedtransaction(
+                transaction,
+                self.source,
+            );
 
-    let observed =
-        ObservedBitcoinTransaction::from_observedtransaction(
-            transaction,
-            self.source,
-        );
+        let captured_flow =
+            BitcoinObservationPipeline::capture_flow(flow);
 
-    let captured_flow =
-        BitcoinObservationPipeline::capture_flow(flow);
+        // This stream authorizes the observation for processing.
+        let authorization_states = [
+            AuthorizationState::Authorized,
+        ];
 
-    // This stream authorizes the observation for processing.
-    let authorization_states = [
-        AuthorizationState::Authorized,
-    ];
-
-    Ok(refresh(
-        pipeline,
-        substrate,
-        observed,
-        captured_flow,
-        &authorization_states,
-    ).await)
-}
-
+        Ok(refresh(
+            pipeline,
+            substrate,
+            observed,
+            captured_flow,
+            &authorization_states,
+        )
+        .await)
+    }
 
     async fn fill(&mut self) -> ObservationResult<()> {
         let message = self
@@ -433,10 +432,6 @@ fn next_persisted_submission(
     Ok(next)
 }
 
-
-
-
-
 /// Validates the active clip and budget, advances the persisted submission
 /// gate, processes the observation once, persists the finalized Bitcoin
 /// inputs, outputs and transaction, derives and persists WirePackets,
@@ -489,21 +484,39 @@ pub async fn refresh(
         )));
     }
 
-    let source = observed.source;
+    let source = observed.source.clone();
+
+    // -------------------------------------------------------------
+    // Convert the one-based persisted submission into the
+    // zero-based pipeline submission index.
+    //
+    // Persisted submission 1 -> pipeline submission 0.
+    // Persisted submission 2 -> pipeline submission 1.
+    // -------------------------------------------------------------
+
+    let submission_index = submission
+        .checked_sub(1)
+        .ok_or_else(|| {
+            fail(format!(
+                "persisted submission must start at 1: submission={submission}"
+            ))
+        })?;
+
+    let submission_index = usize::try_from(submission_index)
+        .map_err(|error| {
+            fail(format!(
+                "pipeline submission index cannot be represented as usize: {error}"
+            ))
+        })?;
 
     // -------------------------------------------------------------
     // Process the observation exactly once.
     // -------------------------------------------------------------
 
-     let submission_index = usize::try_from(submission)
-        .map_err(|error| {
-            fail(format!(
-                "submission ordinal cannot be represented as usize: {error}"
-            ))
-        })?;
-
-    let Some((finalized,payload,
-        total_value_sat,commitment,
+    let Some((
+        finalized,
+        total_value_sat,
+        commitment,
         confirmations,
     )) = pipeline.process(
         substrate,
@@ -517,6 +530,15 @@ pub async fn refresh(
     };
 
     let tx = &finalized.transaction;
+
+    // Payload is metadata attached to the finalized transaction.
+    // The transaction itself remains the canonical collector result.
+    let payload = finalized.payload.as_ref().ok_or_else(|| {
+        fail(
+            "finalized settlement has no Bitcoin UTXO metadata payload",
+        )
+    })?;
+
     let txid = tx.compute_txid();
     let commitment_hex = hex::encode(commitment);
 
@@ -868,19 +890,15 @@ pub async fn refresh(
             source,
         );
 
-    
-Ok(Some((
-    finalized,
-    observed_finalized,
-    total_value_sat,
-    commitment,
-    submission,
-    confirmations,
-)))
+    Ok(Some((
+        finalized,
+        observed_finalized,
+        total_value_sat,
+        commitment,
+        submission,
+        confirmations,
+    )))
 }
-
-
-
 
 /// Decode a length-prefixed WirePacket blob produced by
 /// `persist_wirepackets` / `load_wirepackets`.
