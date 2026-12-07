@@ -1,4 +1,3 @@
-
 use bitcoin::Transaction;
 
 use crate::{
