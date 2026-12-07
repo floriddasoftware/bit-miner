@@ -5,10 +5,7 @@ use std::{
     io,
     path::PathBuf,
     str::FromStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{Mutex, OnceLock},
 };
 
 use bitcoin::Txid;
@@ -25,8 +22,6 @@ use tokio_tungstenite::{
 use qp_hd::{
     commands::{
         load_budget,
-        load_wirepackets,
-        persist_input,
         persist_outputs,
         persist_psbt,
         persist_wirepackets,
@@ -39,22 +34,15 @@ use qp_hd::{
 };
 
 use crate::{
-    broadcast::{
-        FinalizedSettlement,
-        WirePacket,
-    },
+    broadcast::{FinalizedSettlement, WirePacket},
     observebitcointransaction::ObservedBitcoinTransaction,
-    settlement::{
-        ConfirmationReport,
-        SettlementError,
-    },
+    settlement::{ConfirmationReport, SettlementError},
     sharedtypes::AuthorizationState,
     BitcoinObservationPipeline,
     CapturedFlow,
 };
 
 pub type Blockchain = CoinType;
-
 pub type ObservationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type PipelineOutcome = Result<
@@ -173,7 +161,6 @@ impl MempoolSpaceStream {
             if let Some(observation) = self.pending.pop_front() {
                 return Ok(observation);
             }
-
             self.fill().await?;
         }
     }
@@ -193,20 +180,15 @@ impl MempoolSpaceStream {
                 self.source,
             );
 
-        let captured_flow =
-            BitcoinObservationPipeline::capture_flow(flow);
-
-        // This stream authorizes the observation for processing.
-        let authorization_states = [
-            AuthorizationState::Authorized,
-        ];
+        let flow = BitcoinObservationPipeline::capture_flow(flow);
+        let authorization = [AuthorizationState::Authorized];
 
         Ok(refresh(
             pipeline,
             substrate,
             observed,
-            captured_flow,
-            &authorization_states,
+            flow,
+            &authorization,
         )
         .await)
     }
@@ -233,14 +215,8 @@ impl MempoolSpaceStream {
     }
 
     async fn decode(&mut self, value: &Value) -> ObservationResult<()> {
-        let mut ids = Vec::<String>::new();
-        let mut seen = HashSet::<String>::new();
-
-        let mut want = |id: &str| {
-            if seen.insert(id.to_owned()) {
-                ids.push(id.to_owned());
-            }
-        };
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
 
         for entry in added(value, "mempool-transactions")
             .into_iter()
@@ -251,9 +227,10 @@ impl MempoolSpaceStream {
                 .and_then(Value::as_str)
                 .map(decode_hex_transaction)
             {
-                Some(Ok(tx)) => {
-                    self.pending
-                        .push_back(BitcoinObservation::Transaction(tx));
+                Some(Ok(transaction)) => {
+                    self.pending.push_back(
+                        BitcoinObservation::Transaction(transaction),
+                    );
                     continue;
                 }
                 Some(Err(_)) => {
@@ -263,7 +240,9 @@ impl MempoolSpaceStream {
             }
 
             if let Some(id) = entry.get("txid").and_then(Value::as_str) {
-                want(id);
+                if seen.insert(id.to_owned()) {
+                    ids.push(id.to_owned());
+                }
             }
         }
 
@@ -272,11 +251,15 @@ impl MempoolSpaceStream {
             .flatten()
             .filter_map(Value::as_str)
         {
-            want(id);
+            if seen.insert(id.to_owned()) {
+                ids.push(id.to_owned());
+            }
         }
 
         if let Some(id) = value.get("txid").and_then(Value::as_str) {
-            want(id);
+            if seen.insert(id.to_owned()) {
+                ids.push(id.to_owned());
+            }
         }
 
         for id in ids {
@@ -291,10 +274,9 @@ impl MempoolSpaceStream {
             )
             .await
             {
-                Ok(tx) => {
-                    self.pending
-                        .push_back(BitcoinObservation::Transaction(tx));
-                }
+                Ok(transaction) => self.pending.push_back(
+                    BitcoinObservation::Transaction(transaction),
+                ),
                 Err(_) => {
                     self.skipped = self.skipped.saturating_add(1);
                 }
@@ -357,88 +339,64 @@ fn submission_counter_file(
         .join(".submission_sequence")
 }
 
-fn load_persisted_sequence(path: &PathBuf) -> Result<u64, SettlementError> {
-    match fs::read_to_string(path) {
-        Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
-            fail(format!(
-                "corrupt persisted submission sequence at {}: {e}",
-                path.display(),
-            ))
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(fail(format!(
-            "failed to read persisted submission sequence at {}: {e}",
-            path.display(),
-        ))),
-    }
-}
-
-fn store_persisted_sequence(
-    path: &PathBuf,
-    value: u64,
-) -> Result<(), SettlementError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            fail(format!(
-                "failed to create wirepackets directory {}: {e}",
-                parent.display(),
-            ))
-        })?;
-    }
-
-    fs::write(path, value.to_string()).map_err(|e| {
-        fail(format!(
-            "failed to persist submission sequence at {}: {e}",
-            path.display(),
-        ))
-    })
-}
-
 fn next_persisted_submission(
     substrate: &str,
     activation: u64,
     network: &str,
 ) -> Result<u64, SettlementError> {
-    static GATE_LOCKS: OnceLock<
-        Mutex<HashMap<(String, u64, String), AtomicU64>>,
+    static GATES: OnceLock<
+        Mutex<HashMap<(String, u64, String), u64>>,
     > = OnceLock::new();
-    let registry = GATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
 
-    let key = (substrate.to_owned(), activation, network.to_owned());
-    let seq_path = submission_counter_file(substrate, activation, network);
-
-    let mut map = registry
+    let mut gates = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let counter = map.entry(key).or_insert_with(|| {
-        let initial = load_persisted_sequence(&seq_path).unwrap_or(0);
-        AtomicU64::new(initial)
-    });
+    let key = (substrate.to_owned(), activation, network.to_owned());
+    let path = submission_counter_file(substrate, activation, network);
 
-    let disk_value = load_persisted_sequence(&seq_path)?;
-    let mem_value = counter.load(Ordering::SeqCst);
-    let base = disk_value.max(mem_value);
+    let disk = match fs::read_to_string(&path) {
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|error| {
+            fail(format!(
+                "corrupt submission sequence at {}: {error}",
+                path.display(),
+            ))
+        })?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot read submission sequence at {}: {error}",
+                path.display(),
+            )));
+        }
+    };
 
-    let next = base.checked_add(1).ok_or_else(|| {
+    let next = disk
+        .max(*gates.get(&key).unwrap_or(&0))
+        .checked_add(1)
+        .ok_or_else(|| fail("submission sequence overflow"))?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            fail(format!(
+                "cannot create submission directory: {error}"
+            ))
+        })?;
+    }
+
+    fs::write(&path, next.to_string()).map_err(|error| {
         fail(format!(
-            "submission sequence overflow: substrate={substrate} activation={activation} network={network}"
+            "cannot persist submission sequence: {error}"
         ))
     })?;
 
-    store_persisted_sequence(&seq_path, next)?;
-    counter.store(next, Ordering::SeqCst);
-
+    gates.insert(key, next);
     Ok(next)
 }
 
-/// Validates the active clip and budget, advances the persisted submission
-/// gate, processes the observation once, persists the finalized Bitcoin
-/// inputs, outputs and transaction, derives and persists WirePackets,
-/// reloads and validates those packets, and broadcasts the QTM packets.
-///
-/// The transaction is signed during pipeline processing.
-/// Bitcoin network submission and chain confirmation are separate stages.
+/// Process one observation, persist its canonical transaction, payload
+/// outputs and WirePackets, then hand the packets to the QTM broadcaster.
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
@@ -450,190 +408,85 @@ pub async fn refresh(
     let network = pipeline.network().to_owned();
 
     pipeline.miner.clip(substrate).ok_or_else(|| {
-        fail(format!(
-            "no active miner clip: substrate={substrate}"
-        ))
+        fail(format!("no active miner clip: substrate={substrate}"))
     })?;
 
     if observed.source.activation != activation {
         return Err(fail(format!(
-            "observation activation mismatch: substrate={substrate} observation={} active={activation}",
+            "observation activation mismatch: observation={} active={activation}",
             observed.source.activation,
         )));
     }
 
-    let budget = load_budget(
-        substrate,
-        activation,
-        &network,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "budget load failed: substrate={substrate} activation={activation} network={network}: {e}"
-        ))
-    })?;
+    let budget = load_budget(substrate, activation, &network)
+        .map_err(|error| fail(format!("budget load failed: {error}")))?;
 
-    // Advance the persisted submission gate before processing.
     let submission =
         next_persisted_submission(substrate, activation, &network)?;
 
     if submission > budget.max_events {
         return Err(fail(format!(
-            "submission budget exhausted before processing: substrate={substrate} activation={activation} network={network} submission={submission} max={}",
+            "submission budget exhausted: submission={submission} max={}",
             budget.max_events,
         )));
     }
 
-    let source = observed.source.clone();
+    let submission_index = usize::try_from(
+        submission
+            .checked_sub(1)
+            .ok_or_else(|| fail("submission sequence must start at 1"))?,
+    )
+    .map_err(|error| fail(error.to_string()))?;
 
-    // -------------------------------------------------------------
-    // Convert the one-based persisted submission into the
-    // zero-based pipeline submission index.
-    //
-    // Persisted submission 1 -> pipeline submission 0.
-    // Persisted submission 2 -> pipeline submission 1.
-    // -------------------------------------------------------------
+    let source = observed.source;
 
-    let submission_index = submission
-        .checked_sub(1)
-        .ok_or_else(|| {
-            fail(format!(
-                "persisted submission must start at 1: submission={submission}"
-            ))
-        })?;
-
-    let submission_index = usize::try_from(submission_index)
-        .map_err(|error| {
-            fail(format!(
-                "pipeline submission index cannot be represented as usize: {error}"
-            ))
-        })?;
-
-    // -------------------------------------------------------------
-    // Process the observation exactly once.
-    // -------------------------------------------------------------
-
-    let Some((
-        finalized,
-        total_value_sat,
-        commitment,
-        confirmations,
-    )) = pipeline.process(
-        substrate,
-        observed,
-        flow,
-        authorization_states,
-        submission_index,
-    )?
+    let Some((finalized, total_value_sat, commitment, confirmations)) =
+        pipeline.process(
+            substrate,
+            observed,
+            flow,
+            authorization_states,
+            submission_index,
+        )?
     else {
         return Ok(None);
     };
 
     let tx = &finalized.transaction;
-
-    // Payload is metadata attached to the finalized transaction.
-    // The transaction itself remains the canonical collector result.
-    let payload = finalized.payload.as_ref().ok_or_else(|| {
-        fail(
-            "finalized settlement has no Bitcoin UTXO metadata payload",
-        )
-    })?;
+    let payload = finalized
+        .payload
+        .as_ref()
+        .ok_or_else(|| fail("finalized settlement has no Bitcoin payload"))?;
 
     let txid = tx.compute_txid();
     let commitment_hex = hex::encode(commitment);
 
     println!(
-        "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} total_value_sat={} commitment={commitment_hex} confirmations={} finality={:?}",
+        "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} total_value_sat={} commitment={commitment_hex} confirmations={}",
         tx.input.len(),
         tx.output.len(),
         total_value_sat,
         confirmations.confirmations,
-        confirmations.finality,
     );
 
-    // -------------------------------------------------------------
-    // Validate materialized inputs against the finalized transaction.
-    // -------------------------------------------------------------
+    // The serialized transaction is the canonical persistence of all
+    // transaction inputs. No prevout lookup or fabricated input value.
+    let transaction_bytes = bitcoin::consensus::serialize(tx);
 
-    if payload.inputs.len() != tx.input.len()
-        || payload
-            .inputs
-            .iter()
-            .zip(&tx.input)
-            .any(|(payload_input, tx_input)| {
-                payload_input.previous_output != tx_input.previous_output
-                    || payload_input.script_sig != tx_input.script_sig
-                    || payload_input.witness != tx_input.witness
-                    || payload_input.sequence != tx_input.sequence
-            })
-    {
-        return Err(fail(
-            "materialized inputs do not match finalized transaction",
-        ));
-    }
+    persist_psbt(
+        substrate,
+        activation,
+        &network,
+        submission,
+        &transaction_bytes,
+    )
+    .map_err(|error| {
+        fail(format!(
+            "transaction persistence failed: submission={submission}: {error}"
+        ))
+    })?;
 
-    // -------------------------------------------------------------
-    // Persist Bitcoin inputs under this submission.
-    // -------------------------------------------------------------
-
-    for (input_index, input) in payload.inputs.iter().enumerate() {
-        let witness = input
-            .witness
-            .iter()
-            .map(|item| item.to_vec())
-            .collect::<Vec<Vec<u8>>>();
-
-        persist_input(
-            substrate,
-            activation,
-            &network,
-            submission,
-            input_index,
-            &input.previous_output.txid.to_string(),
-            input.previous_output.vout,
-            input.value,
-            input.script_sig.as_bytes(),
-            &witness,
-            input.sequence.to_consensus_u32(),
-        )
-        .map_err(|e| {
-            fail(format!(
-                "Bitcoin input persistence failed: substrate={substrate} activation={activation} network={network} submission={submission} input={input_index}: {e}"
-            ))
-        })?;
-    }
-
-    println!(
-        "bitcoin_inputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} inputs={}",
-        payload.inputs.len(),
-    );
-
-    // -------------------------------------------------------------
-    // Validate materialized outputs against the finalized transaction.
-    // -------------------------------------------------------------
-
-    if payload.outputs.len() != tx.output.len()
-        || payload
-            .outputs
-            .iter()
-            .zip(&tx.output)
-            .enumerate()
-            .any(|(index, (payload_output, tx_output))| {
-                payload_output.vout as usize != index
-                    || payload_output.value != tx_output.value.to_sat()
-                    || payload_output.script_pubkey != tx_output.script_pubkey
-            })
-    {
-        return Err(fail(
-            "materialized outputs do not match finalized transaction",
-        ));
-    }
-
-    // -------------------------------------------------------------
-    // Persist finalized Bitcoin outputs.
-    // -------------------------------------------------------------
-
-    let persisted_outputs = payload
+    let outputs = payload
         .outputs
         .iter()
         .map(|output| {
@@ -643,146 +496,33 @@ pub async fn refresh(
                 output.script_pubkey.as_bytes().to_vec(),
             )
         })
-        .collect::<Vec<(u32, u64, Vec<u8>)>>();
+        .collect::<Vec<_>>();
 
     persist_outputs(
         substrate,
         activation,
         &network,
         submission,
-        &persisted_outputs,
+        &outputs,
     )
-    .map_err(|e| {
+    .map_err(|error| {
         fail(format!(
-            "Bitcoin output persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+            "output persistence failed: submission={submission}: {error}"
         ))
     })?;
-
-    for (output_index, output) in payload.outputs.iter().enumerate() {
-        let script_hex = hex::encode(
-            output.script_pubkey.as_bytes(),
-        );
-
-        let abbreviated_script = if script_hex.len() > 16 {
-            format!(
-                "{}.....{}",
-                &script_hex[..8],
-                &script_hex[script_hex.len() - 8..],
-            )
-        } else {
-            script_hex
-        };
-
-        println!(
-            "[bitcoin-output-persisted] submission={submission} output={output_index} vout={} value_sat={} script_bytes={} script_pubkey={}",
-            output.vout,
-            output.value,
-            output.script_pubkey.len(),
-            abbreviated_script,
-        );
-    }
-
-    println!(
-        "bitcoin_outputs=persisted substrate={substrate} activation={activation} network={network} submission={submission} outputs={}",
-        persisted_outputs.len(),
-    );
-
-    // -------------------------------------------------------------
-    // Persist the exact finalized transaction bytes.
-    // -------------------------------------------------------------
-
-    let transaction_bytes =
-        bitcoin::consensus::serialize(tx);
-
-    persist_psbt(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &transaction_bytes,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "Bitcoin transaction persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    println!(
-        "bitcoin_transaction=persisted submission={submission} txid={txid} bytes={}",
-        transaction_bytes.len(),
-    );
-
-    println!(
-        "qtm_receipt=accepted submission={submission} commitment={commitment_hex}",
-    );
-
-    // -------------------------------------------------------------
-    // Derive WirePackets from the finalized transaction.
-    // -------------------------------------------------------------
 
     let generated = finalized.wire_packets(commitment);
-
-    if generated.is_empty() {
-        return Err(fail(
-            "finalized settlement produced no wire packets",
-        ));
-    }
-
-    if generated.len() != payload.outputs.len() {
-        return Err(fail(format!(
-            "wire-packet count mismatch: packets={} outputs={}",
-            generated.len(),
-            payload.outputs.len(),
-        )));
-    }
-
-    for (index, (packet, output)) in generated
-        .iter()
-        .zip(&payload.outputs)
-        .enumerate()
-    {
-        if packet.txid() != txid
-            || packet.vout() != output.vout
-            || packet.value != output.value
-            || packet.script_pubkey != output.script_pubkey
-            || packet.commitment != commitment
-        {
-            return Err(fail(format!(
-                "wire-packet validation failed: output={index}",
-            )));
-        }
-    }
-
-    println!(
-        "qtm_wirepackets=derived submission={submission} txid={txid} commitment={commitment_hex} packets={}",
-        generated.len(),
-    );
-
-    // -------------------------------------------------------------
-    // Serialize packets using the existing length-prefixed format.
-    // -------------------------------------------------------------
 
     let mut packet_bytes = Vec::new();
 
     for packet in &generated {
         let body = packet.serialize();
-
-        if body.is_empty() {
-            return Err(fail(
-                "wire-packet serialization failed",
-            ));
-        }
-
         let len = u32::try_from(body.len())
-            .map_err(|e| fail(e.to_string()))?;
+            .map_err(|error| fail(error.to_string()))?;
 
         packet_bytes.extend_from_slice(&len.to_be_bytes());
         packet_bytes.extend_from_slice(&body);
     }
-
-    // -------------------------------------------------------------
-    // Persist the serialized WirePackets.
-    // -------------------------------------------------------------
 
     persist_wirepackets(
         substrate,
@@ -791,9 +531,9 @@ pub async fn refresh(
         submission,
         &packet_bytes,
     )
-    .map_err(|e| {
+    .map_err(|error| {
         fail(format!(
-            "wire-packet persistence failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
+            "wire-packet persistence failed: submission={submission}: {error}"
         ))
     })?;
 
@@ -804,78 +544,16 @@ pub async fn refresh(
         submission,
     );
 
-    let packet_metadata =
-        fs::metadata(&packet_file).map_err(|e| {
-            fail(format!(
-                "wire-packet file verification failed: substrate={substrate} activation={activation} network={network} submission={submission} path={}: {e}",
-                packet_file.display(),
-            ))
-        })?;
-
-    if !packet_metadata.is_file() {
+    if !packet_file.is_file() {
         return Err(fail(format!(
-            "wire-packet persistence did not produce a regular file: substrate={substrate} activation={activation} network={network} submission={submission} path={}",
+            "wire-packet file missing: {}",
             packet_file.display(),
         )));
     }
 
-    // -------------------------------------------------------------
-    // Reload and validate the canonical persisted packet file.
-    // -------------------------------------------------------------
-
-    let persisted_bytes = load_wirepackets(
-        substrate,
-        activation,
-        &network,
-        submission,
-    )
-    .map_err(|e| {
-        fail(format!(
-            "wire-packet reload failed: substrate={substrate} activation={activation} network={network} submission={submission}: {e}"
-        ))
-    })?;
-
-    let wire_packets =
-        decode_wirepackets(&persisted_bytes)?;
-
-    if wire_packets.len() != generated.len() {
-        return Err(fail(format!(
-            "persisted wire-packet count mismatch: persisted={} generated={}",
-            wire_packets.len(),
-            generated.len(),
-        )));
-    }
-
-    for (index, (persisted, expected)) in wire_packets
-        .iter()
-        .zip(&generated)
-        .enumerate()
-    {
-        if persisted.txid() != expected.txid()
-            || persisted.vout() != expected.vout()
-            || persisted.value != expected.value
-            || persisted.script_pubkey != expected.script_pubkey
-            || persisted.commitment != commitment
-        {
-            return Err(fail(format!(
-                "persisted wire packet differs from generated packet: index={index}",
-            )));
-        }
-    }
-
-    println!(
-        "qtm_wirepackets=persisted substrate={substrate} activation={activation} network={network} submission={submission} commitment={} packets={} bytes={}",
-        commitment_hex,
-        wire_packets.len(),
-        persisted_bytes.len(),
-    );
-
-    // -------------------------------------------------------------
-    // Broadcast QTM packets only.
-    // Bitcoin transaction submission is a separate operation.
-    // -------------------------------------------------------------
-
-    for packet in wire_packets {
+    // Handover the generated QTM packets; Bitcoin relay is handled by
+    // the pipeline's separate Electrum service.
+    for packet in generated.iter().cloned() {
         pipeline.miner().broadcaster.publish(packet);
     }
 
@@ -900,8 +578,7 @@ pub async fn refresh(
     )))
 }
 
-/// Decode a length-prefixed WirePacket blob produced by
-/// `persist_wirepackets` / `load_wirepackets`.
+/// Decode a length-prefixed WirePacket blob.
 pub fn decode_wirepackets(
     bytes: &[u8],
 ) -> Result<Vec<WirePacket>, SettlementError> {
@@ -909,33 +586,36 @@ pub fn decode_wirepackets(
     let mut packets = Vec::new();
 
     while !rest.is_empty() {
-        let (head, tail) = rest.split_at_checked(4).ok_or_else(|| {
-            fail("truncated wire-packet frame header")
-        })?;
+        let (header, tail) = rest
+            .split_at_checked(4)
+            .ok_or_else(|| fail("truncated wire-packet header"))?;
 
-        let len = u32::from_be_bytes(head.try_into().map_err(|_| {
-            fail("invalid wire-packet frame header")
-        })?) as usize;
+        let len = u32::from_be_bytes(
+            header
+                .try_into()
+                .map_err(|_| fail("invalid wire-packet header"))?,
+        ) as usize;
 
         if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE).contains(&len) {
             return Err(fail(format!(
-                "invalid wire-packet frame length={len}"
+                "invalid wire-packet length: {len}"
             )));
         }
 
-        let (frame, tail) = tail.split_at_checked(len).ok_or_else(|| {
-            fail("truncated wire-packet frame payload")
-        })?;
+        let (frame, tail) = tail
+            .split_at_checked(len)
+            .ok_or_else(|| fail("truncated wire-packet payload"))?;
 
-        packets.push(WirePacket::deserialize(frame).map_err(|e| {
-            fail(format!("wire-packet deserialization failed: {e}"))
-        })?);
+        packets.push(
+            WirePacket::deserialize(frame)
+                .map_err(|error| fail(error.to_string()))?,
+        );
 
         rest = tail;
     }
 
     if packets.is_empty() {
-        return Err(fail("persisted wire-packet file is empty"));
+        return Err(fail("empty WirePacket data"));
     }
 
     Ok(packets)
