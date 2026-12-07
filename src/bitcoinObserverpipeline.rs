@@ -1,4 +1,4 @@
-use bitcoin::{sighash::EcdsaSighashType, Transaction};
+use bitcoin::sighash::EcdsaSighashType;
 
 use qp_hd::{
     protocol_id::LockedStructure,
@@ -319,7 +319,7 @@ impl BitcoinObservationPipeline {
             mut payload,
             signing_receipt,
         ) = ObservedBitcoinTransaction::new_transact(
-            event_receipt,
+            &event_receipt,
             bitcoin_inputs,
             bitcoin_outputs,
             source.clone(),
@@ -360,8 +360,6 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        let tx_ref: &mut Transaction = &mut materialized.transaction;
-
         for (input_index, input) in payload.inputs.iter_mut().enumerate() {
             if input.previous_output.txid != observed.txid {
                 return Err(SettlementError::Backend(format!(
@@ -398,7 +396,7 @@ impl BitcoinObservationPipeline {
             input
                 .sign_with_event(
                     &signing_receipt,
-                    tx_ref,
+                    &mut materialized.transaction,
                     input_index,
                     EcdsaSighashType::All,
                 )
