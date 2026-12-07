@@ -17,7 +17,6 @@ use crate::{
     miner::{ActiveClip, Miner},
     observebitcointransaction::ObservedBitcoinTransaction,
     qpeventreceipt::EventReceipt,
-    qpoutputsbitcoininput::BitcoinInput,
     render::RenderState,
     settlement::{ConfirmationReport, SettlementEngine, SettlementError},
     sharedtypes::{AuthorizationState, SettlementState},
@@ -109,7 +108,6 @@ impl BitcoinObservationPipeline {
     ) -> Result<
         Option<(
             FinalizedSettlement,
-            BitcoinPayload,
             u128,
             [u8; 32],
             ConfirmationReport,
@@ -163,21 +161,19 @@ impl BitcoinObservationPipeline {
             depth: Depth::new("qp/payload"),
         };
 
-        let mut event_receipt =
+        let event_receipt =
             EventReceipt::new(event, SettlementState::Pending, locked)
                 .map_err(|error| SettlementError::Backend(error.to_string()))?;
 
-        let (bitcoin_inputs, bitcoin_outputs, total_value_sat, depth) =
-            self.utxo
-                .collect(&observed, &event_receipt, authorization_states)?;
+        // The collector now returns the complete Bitcoin transaction
+        // and its total value. It does not consume the QTM event receipt.
+        let (bitcoin_transaction, total_value_sat) =
+            self.utxo.collect(&observed, authorization_states)?;
 
-        event_receipt.event.depth = depth;
-
-        let Some((finalized, payload, total_value_sat, confirmations)) =
+        let Some((finalized, total_value_sat, confirmations)) =
             self.advance_materialize(
                 substrate,
-                bitcoin_inputs,
-                bitcoin_outputs,
+                bitcoin_transaction,
                 total_value_sat,
                 event_receipt,
                 observed,
@@ -189,32 +185,29 @@ impl BitcoinObservationPipeline {
 
         Ok(Some((
             finalized,
-            payload,
             total_value_sat,
             commitment,
             confirmations,
         )))
     }
 
+    /// Collects the complete observed Bitcoin transaction and its total value.
+    ///
+    /// The collector contract is:
+    /// `Result<(bitcoin::Transaction, u128), SettlementError>`.
     #[inline(always)]
-    pub fn bitcoin_inputs(
-        &mut self,
+    pub fn bitcoin_transaction(
+        &self,
         observed: &ObservedBitcoinTransaction,
-        event_receipt: &EventReceipt,
         authorization_states: &[AuthorizationState],
-    ) -> Result<
-        (Vec<BitcoinInput>, Vec<BitcoinOutput>, u128, Depth),
-        SettlementError,
-    > {
-        self.utxo
-            .collect(observed, event_receipt, authorization_states)
+    ) -> Result<(bitcoin::Transaction, u128), SettlementError> {
+        self.utxo.collect(observed, authorization_states)
     }
 
     pub fn advance_materialize(
         &mut self,
         substrate: &str,
-        bitcoin_inputs: Vec<BitcoinInput>,
-        bitcoin_outputs: Vec<BitcoinOutput>,
+        bitcoin_transaction: bitcoin::Transaction,
         total_value_sat: u128,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
@@ -222,7 +215,6 @@ impl BitcoinObservationPipeline {
     ) -> Result<
         Option<(
             FinalizedSettlement,
-            BitcoinPayload,
             u128,
             ConfirmationReport,
         )>,
@@ -232,32 +224,38 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
-        if bitcoin_inputs.is_empty() {
-            return Err(SettlementError::Unsupported(
-                "cannot materialize settlement without Bitcoin inputs",
-            ));
-        }
-
         if observed.transaction.compute_txid() != observed.txid {
             return Err(SettlementError::Backend(
                 "observed transaction txid does not match its transaction".into(),
             ));
         }
 
-        // Preserve the collector's natural input/output flow.
-        // No input aggregation, output consolidation, or destination rewriting.
-        let payload = BitcoinPayload::new(
-            bitcoin_inputs,
-            bitcoin_outputs,
-        );
+        if bitcoin_transaction.compute_txid() != observed.txid {
+            return Err(SettlementError::Backend(
+                "collector transaction txid does not match the observed transaction".into(),
+            ));
+        }
 
-        let transaction = observed.transaction;
-        let txid = transaction.compute_txid();
-        let wtxid = transaction.compute_wtxid();
+        if bitcoin_transaction.input.is_empty() {
+            return Err(SettlementError::Unsupported(
+                "cannot materialize settlement without Bitcoin inputs",
+            ));
+        }
+
+        if bitcoin_transaction.output.is_empty() {
+            return Err(SettlementError::Unsupported(
+                "cannot materialize settlement without Bitcoin outputs",
+            ));
+        }
+
+        // Keep the collector's complete transaction as the canonical
+        // transaction. Do not rebuild, consolidate, or rewrite its flow.
+        let txid = bitcoin_transaction.compute_txid();
+        let wtxid = bitcoin_transaction.compute_wtxid();
 
         let EventReceipt { event, locked, .. } = event_receipt;
 
-        let script_sig = transaction
+        let script_sig = bitcoin_transaction
             .input
             .first()
             .map(|input| input.script_sig.clone())
@@ -274,13 +272,14 @@ impl BitcoinObservationPipeline {
             script_sig,
         );
 
-        // FinalizedSettlement receives the original transaction and
-        // the unmodified collector payload.
+        // The collector's new return type contains a raw Bitcoin transaction
+        // and total value, not a BitcoinPayload. Do not fabricate semantic
+        // BitcoinInput metadata from raw transaction inputs.
         let finalized = FinalizedSettlement::new(
             Some(settlement_receipt),
-            transaction,
+            bitcoin_transaction,
             Some(observed.source),
-            Some(payload.clone()),
+            None,
             Some(submission),
         );
 
@@ -323,8 +322,8 @@ impl BitcoinObservationPipeline {
             self.activation,
             self.network,
             submission,
-            payload.input_count(),
-            payload.output_count(),
+            finalized.transaction.input.len(),
+            finalized.transaction.output.len(),
             total_value_sat,
             txid,
             wtxid,
@@ -333,7 +332,6 @@ impl BitcoinObservationPipeline {
 
         Ok(Some((
             finalized,
-            payload,
             total_value_sat,
             confirmations,
         )))
@@ -395,12 +393,14 @@ impl BitcoinObservationPipeline {
             .push_int(1)
             .into_script();
 
+        let source = observed.source.clone();
+
         let coinbase = ObservedBitcoinTransaction::new_coinbase_transaction(
             block_height,
             0,
             miner_script_pubkey,
             coinbase_script,
-            observed.source,
+            source.clone(),
         )
         .map_err(|error| {
             SettlementError::Backend(format!(
@@ -460,7 +460,7 @@ impl BitcoinObservationPipeline {
         let finalized = FinalizedSettlement::new(
             Some(settlement_receipt),
             transaction,
-            Some(observed.source),
+            Some(source),
             Some(payload.clone()),
             Some(submission),
         );
