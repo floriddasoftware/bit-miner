@@ -1,6 +1,7 @@
 use qtm_graph::graph::{
     frame::Direction,
 };
+use quantom_value::Heritage;
 
 use crate::bitcoin_observation_pipeline::{
     BitcoinObservationPipeline,
@@ -27,6 +28,12 @@ impl BitcoinEventBlock {
     pub fn blockchain(&self) -> &Direction {
         &self.blockchain
     }
+    
+/// Returns the Heritage retained by the blockchain's QTM EventMap.
+#[inline(always)]
+pub fn blockchain_headers(&self) -> &Heritage {
+    &self.blockchain.event.heritage
+}
 
     #[inline(always)]
     pub fn pipeline(&self) -> &BitcoinObservationPipeline {
