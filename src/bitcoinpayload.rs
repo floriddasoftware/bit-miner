@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 
+use bitcoin::Txid;
 use qtm_graph::graph::frame::Depth;
 use quantom_value::{QuantPerm, Retain};
 
@@ -55,9 +57,58 @@ pub struct BitcoinWallet {
     pub addresses: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MempoolEntry {
+    pub payload: BitcoinPayload,
+    pub fee: u128,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BitcoinMempool {
-    pub transaction_ids: Vec<bitcoin::Txid>,
+    pub transactions: HashMap<Txid, MempoolEntry>,
+}
+
+impl BitcoinMempool {
+    #[inline(always)]
+    pub fn insert(
+        &mut self,
+        txid: Txid,
+        payload: BitcoinPayload,
+        manifold: &QuantPerm,
+        delta: u128,
+    ) -> Option<MempoolEntry> {
+        let fee = payload.fee_mass(manifold, delta);
+
+        self.transactions.insert(
+            txid,
+            MempoolEntry { payload, fee },
+        )
+    }
+
+    #[inline(always)]
+    pub fn get(&self, txid: &Txid) -> Option<&MempoolEntry> {
+        self.transactions.get(txid)
+    }
+
+    #[inline(always)]
+    pub fn remove(&mut self, txid: &Txid) -> Option<MempoolEntry> {
+        self.transactions.remove(txid)
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, txid: &Txid) -> bool {
+        self.transactions.contains_key(txid)
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.transactions.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.transactions.is_empty()
+    }
 }
 
 #[repr(C)]
@@ -104,16 +155,6 @@ impl BitcoinPayload {
     }
 
     #[inline(always)]
-    pub fn from_mempool(_mempool: &BitcoinMempool) -> Self {
-        Self {
-            addresses: Vec::new(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            payload_type: PayloadType::Mempool,
-        }
-    }
-
-    #[inline(always)]
     pub fn input_count(&self) -> usize {
         self.inputs.len()
     }
@@ -152,9 +193,7 @@ impl BitcoinPayload {
             .iter()
             .enumerate()
             .fold(0u128, |mass, (position, input)| {
-                mass.saturating_add(
-                    input.deep(manifold, position).mass,
-                )
+                mass.saturating_add(input.deep(manifold, position).mass)
             });
 
         let output_offset = self.inputs.len();
@@ -171,32 +210,23 @@ impl BitcoinPayload {
                 )
             });
 
-        let address_offset = self
-            .inputs
-            .len()
-            .saturating_add(self.outputs.len());
+        let address_offset = self.inputs.len().saturating_add(self.outputs.len());
 
         let address_mass = self
             .addresses
             .iter()
             .enumerate()
             .fold(0u128, |mass, (position, address)| {
-                let byte_mass = address
-                    .as_bytes()
-                    .iter()
-                    .fold(0u128, |sum, byte| {
-                        sum.saturating_add(u128::from(*byte))
-                    });
+                let byte_mass = address.as_bytes().iter().fold(
+                    0u128,
+                    |sum, byte| sum.saturating_add(u128::from(*byte)),
+                );
 
-                let retained =
-                    manifold.retain(byte_mass, manifold.dimension());
-
+                let retained = manifold.retain(byte_mass, manifold.dimension());
                 let mut depth = Depth::new("qp/payload");
                 depth.insert("address", address_offset + position, retained);
 
-                mass.saturating_add(
-                    Miner::deep(manifold, &depth).mass,
-                )
+                mass.saturating_add(Miner::deep(manifold, &depth).mass)
             });
 
         manifold.retain(
@@ -211,24 +241,16 @@ impl BitcoinPayload {
     pub fn replay_mass(&self, manifold: &QuantPerm) -> u128 {
         self.retained(manifold).mass
     }
-    
-    
-    #[inline(always)]
-pub fn replay_sat(value: u64) -> u64 {
-    value / 100
-}
 
     #[inline(always)]
-    pub fn fee_mass(
-        &self,
-        manifold: &QuantPerm,
-        delta: u128,
-    ) -> u128 {
+    pub fn replay_sat(value: u64) -> u64 {
+        value / 100
+    }
+
+    #[inline(always)]
+    pub fn fee_mass(&self, manifold: &QuantPerm, delta: u128) -> u128 {
         self.replay_mass(manifold)
             .saturating_mul(delta)
             / 100
     }
 }
-
-
-
