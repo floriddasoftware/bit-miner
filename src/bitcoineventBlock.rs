@@ -35,6 +35,13 @@ pub fn blockchain_headers(&self) -> &Heritage {
     &self.blockchain.event.heritage
 }
 
+/// Returns the blockchain Heritage state used by script-hash
+/// history status subscriptions.
+#[inline(always)]
+pub fn blockchain_state(&self) -> &QuantPerm {
+    &self.blockchain.event.heritage.state
+}
+
     #[inline(always)]
     pub fn pipeline(&self) -> &BitcoinObservationPipeline {
         &self.pipeline
