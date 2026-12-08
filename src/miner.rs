@@ -8,7 +8,10 @@ use quantom_value::{Heritage, QuantPerm, Retain};
 
 use qp_hd::{PersistedEvent, QuantumTransaction};
 
-use crate::broadcast::{Broadcaster, WirePacket};
+use crate::{
+    bitcoinpayload::BitcoinMempool,
+    broadcast::{Broadcaster, WirePacket},
+};
 
 pub struct ActiveClip {
     pub substrate: String,
@@ -19,6 +22,7 @@ pub struct Miner {
     pub clips: Vec<ActiveClip>,
     pub broadcaster: Broadcaster,
     pub transaction: Option<QuantumTransaction>,
+    pub mempool: BitcoinMempool,
 }
 
 fn not_found(message: String) -> io::Error {
@@ -37,6 +41,7 @@ impl Miner {
             clips: vec![clip],
             broadcaster: Broadcaster::init(),
             transaction: None,
+            mempool: BitcoinMempool::default(),
         }
     }
 
@@ -44,18 +49,32 @@ impl Miner {
     pub fn clips(&self) -> &[ActiveClip] {
         &self.clips
     }
-    
-/// Transfers ownership of the inbound TCP packet receiver.
-#[inline]
-pub fn take_inbound(
-    &mut self,
-) -> Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>> {
-    self.broadcaster.take_inbound()
-}
+
+    /// Transfers ownership of the inbound TCP packet receiver.
+    #[inline]
+    pub fn take_inbound(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>> {
+        self.broadcaster.take_inbound()
+    }
 
     #[inline(always)]
     pub fn clip(&self, substrate: &str) -> Option<&ActiveClip> {
-        self.clips.iter().find(|clip| clip.substrate == substrate)
+        self.clips
+            .iter()
+            .find(|clip| clip.substrate == substrate)
+    }
+
+    /// Returns the miner's Bitcoin mempool.
+    #[inline(always)]
+    pub fn mempool(&self) -> &BitcoinMempool {
+        &self.mempool
+    }
+
+    /// Returns mutable access to the miner's Bitcoin mempool.
+    #[inline(always)]
+    pub fn mempool_mut(&mut self) -> &mut BitcoinMempool {
+        &mut self.mempool
     }
 
     #[inline(always)]
