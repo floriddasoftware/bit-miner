@@ -6,7 +6,7 @@ use std::{
 };
 
 use bitcoin::{
-    hashes::{sha256, Hash},
+    hashes::{sha256, sha256d, Hash},
     psbt::Psbt,
     OutPoint, ScriptBuf, Txid,
 };
@@ -26,6 +26,112 @@ use crate::{
 pub struct BitcoinHistoryEntry {
     pub tx_hash: Txid,
     pub height: i32,
+}
+
+/// Electrum blockchain.scripthash.listunspent response entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitcoinUnspentEntry {
+    pub tx_hash: Txid,
+    pub tx_pos: u32,
+    pub height: i32,
+    pub value: u64,
+}
+
+/// Electrum blockchain.transaction.id_from_pos response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitcoinTransactionMerkle {
+    pub tx_hash: Txid,
+    pub merkle: Vec<Txid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BitcoinTransactionIdFromPos {
+    Transaction(Txid),
+    Merkle(BitcoinTransactionMerkle),
+}
+
+/// Calculate a Bitcoin Merkle parent from two transaction hashes.
+///
+/// Bitcoin hashes are concatenated in their internal consensus byte
+/// representation and hashed using double SHA-256.
+#[inline]
+fn bitcoin_merkle_parent(left: &Txid, right: &Txid) -> Txid {
+    let mut bytes = [0u8; 64];
+
+    bytes[..32].copy_from_slice(
+        &left.to_raw_hash().to_byte_array(),
+    );
+
+    bytes[32..].copy_from_slice(
+        &right.to_raw_hash().to_byte_array(),
+    );
+
+    Txid::from_raw_hash(sha256d::Hash::hash(&bytes))
+}
+
+/// Calculate the Bitcoin Merkle root and the sibling proof for one
+/// transaction position.
+///
+/// The final hash at an odd-width level is duplicated, as required
+/// by Bitcoin's Merkle-tree construction.
+fn bitcoin_merkle_proof(
+    txids: &[Txid],
+    tx_pos: usize,
+) -> io::Result<(Txid, Vec<Txid>)> {
+    if txids.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot calculate a Merkle tree for an empty block",
+        ));
+    }
+
+    if tx_pos >= txids.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "transaction position {tx_pos} is outside the block transaction range 0..{}",
+                txids.len()
+            ),
+        ));
+    }
+
+    let mut level = txids.to_vec();
+    let mut position = tx_pos;
+    let mut proof = Vec::new();
+
+    while level.len() > 1 {
+        let sibling_position = position ^ 1;
+
+        // When the level has an odd number of hashes, the final
+        // transaction hash is paired with itself.
+        let sibling = level
+            .get(sibling_position)
+            .copied()
+            .unwrap_or(level[position]);
+
+        proof.push(sibling);
+
+        let mut next_level =
+            Vec::with_capacity((level.len() + 1) / 2);
+
+        for pair in level.chunks(2) {
+            let left = pair[0];
+
+            let right = pair
+                .get(1)
+                .copied()
+                .unwrap_or(left);
+
+            next_level.push(
+                bitcoin_merkle_parent(&left, &right),
+            );
+        }
+
+        position /= 2;
+        level = next_level;
+    }
+
+    Ok((level[0], proof))
 }
 
 pub struct BitcoinEventBlock {
@@ -60,6 +166,14 @@ impl BitcoinEventBlock {
         &self.blockchain.event.heritage.state
     }
 
+    /// QTM block height.
+    ///
+    /// Each blockchain state identifies its block through activations.
+    #[inline(always)]
+    pub fn blockchain_height(&self) -> u64 {
+        self.blockchain_state().activations()
+    }
+
     #[inline(always)]
     pub fn blockchain_coordinate(&self) -> [u8; 32] {
         Qtm::derive_coordinate(self.blockchain_state())
@@ -82,6 +196,7 @@ impl BitcoinEventBlock {
         &self,
     ) -> Result<[u8; 32], Box<dyn Error + Send + Sync>> {
         let script = self.blockchain_script_pubkey()?;
+
         let mut hash =
             sha256::Hash::hash(script.as_bytes()).to_byte_array();
 
@@ -90,20 +205,131 @@ impl BitcoinEventBlock {
         Ok(hash)
     }
 
+    /// Electrum:
+    /// blockchain.transaction.id_from_pos(height, tx_pos, merkle)
+    ///
+    /// The active QTM block height is blockchain_state().activations().
+    ///
+    /// Persisted submission units are read in ascending order. Their
+    /// transaction IDs form the ordered transaction list for this block.
+    ///
+    /// When merkle is false, returns only the transaction ID.
+    ///
+    /// When merkle is true, calculates the Bitcoin Merkle tree from
+    /// those transaction IDs and returns the requested transaction's
+    /// sibling hashes.
+    pub fn blockchain_transaction_id_from_pos(
+        &self,
+        substrate: &str,
+        height: u64,
+        tx_pos: u32,
+        merkle: bool,
+    ) -> io::Result<BitcoinTransactionIdFromPos> {
+        let block_height = self.blockchain_height();
+
+        if height != block_height {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "block height {height} does not match active QTM block height {block_height}"
+                ),
+            ));
+        }
+
+        let activation = self.pipeline.activation();
+        let network = self.pipeline.network();
+
+        let budget = load_budget(
+            substrate,
+            activation,
+            network,
+        )?;
+
+        let position = usize::try_from(tx_pos).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "transaction position does not fit usize",
+            )
+        })?;
+
+        let mut txids = Vec::new();
+
+        // The persisted block transaction list is ordered by its
+        // zero-based submission index.
+        for unit in 0..=budget.max_events {
+            let psbt_bytes = load_psbt(
+                substrate,
+                activation,
+                network,
+                unit,
+            )?;
+
+            let psbt = Psbt::deserialize(&psbt_bytes).map_err(
+                |error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "failed to deserialize PSBT for block transaction position {unit}: {error}"
+                        ),
+                    )
+                },
+            )?;
+
+            txids.push(psbt.unsigned_tx.compute_txid());
+        }
+
+        let tx_hash = txids
+            .get(position)
+            .copied()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "transaction position {tx_pos} does not exist at block height {height}"
+                    ),
+                )
+            })?;
+
+        if !merkle {
+            return Ok(
+                BitcoinTransactionIdFromPos::Transaction(tx_hash),
+            );
+        }
+
+        let (_merkle_root, proof) =
+            bitcoin_merkle_proof(&txids, position)?;
+
+        Ok(
+            BitcoinTransactionIdFromPos::Merkle(
+                BitcoinTransactionMerkle {
+                    tx_hash,
+                    merkle: proof,
+                },
+            ),
+        )
+    }
+
     pub fn blockchain_scripthash_get_balance(
         &self,
         substrate: &str,
     ) -> io::Result<u128> {
         let activation = self.pipeline.activation();
         let network = self.pipeline.network();
-        let budget = load_budget(substrate, activation, network)?;
+
+        let budget = load_budget(
+            substrate,
+            activation,
+            network,
+        )?;
 
         let script = self
             .blockchain_script_pubkey()
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Bitcoin script derivation failed: {error}"),
+                    format!(
+                        "Bitcoin script derivation failed: {error}"
+                    ),
                 )
             })?;
 
@@ -141,24 +367,29 @@ impl BitcoinEventBlock {
     ) -> io::Result<Vec<BitcoinHistoryEntry>> {
         let activation = self.pipeline.activation();
         let network = self.pipeline.network();
-        let budget = load_budget(substrate, activation, network)?;
 
-        let height =
-            i32::try_from(self.blockchain_state().activations()).map_err(
-                |_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "QTM activation does not fit Electrum history height",
-                    )
-                },
-            )?;
+        let budget = load_budget(
+            substrate,
+            activation,
+            network,
+        )?;
+
+        let height = i32::try_from(self.blockchain_height())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "QTM activation does not fit Electrum history height",
+                )
+            })?;
 
         let script = self
             .blockchain_script_pubkey()
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Bitcoin script derivation failed: {error}"),
+                    format!(
+                        "Bitcoin script derivation failed: {error}"
+                    ),
                 )
             })?;
 
@@ -166,8 +397,12 @@ impl BitcoinEventBlock {
         let mut history = Vec::new();
 
         for unit in 0..=budget.max_events {
-            let psbt_bytes =
-                load_psbt(substrate, activation, network, unit)?;
+            let psbt_bytes = load_psbt(
+                substrate,
+                activation,
+                network,
+                unit,
+            )?;
 
             let psbt =
                 Psbt::deserialize(&psbt_bytes).map_err(|error| {
@@ -251,20 +486,25 @@ impl BitcoinEventBlock {
         let activation = self.pipeline.activation();
         let network = self.pipeline.network();
 
-        let budget = load_budget(substrate, activation, network)?;
+        let budget = load_budget(
+            substrate,
+            activation,
+            network,
+        )?;
 
         let script = self
             .blockchain_script_pubkey()
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Bitcoin script derivation failed: {error}"),
+                    format!(
+                        "Bitcoin script derivation failed: {error}"
+                    ),
                 )
             })?;
 
         let target_script = script.as_bytes();
 
-        // Confirm that the requested substrate is an active miner clip.
         if self.pipeline.miner().clip(substrate).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -274,13 +514,16 @@ impl BitcoinEventBlock {
 
         let mempool = self.pipeline.miner().mempool();
 
-        // Outpoints belonging to this script, including persisted outputs
-        // and outputs created by other unconfirmed mempool transactions.
-        let mut target_outpoints = HashSet::<OutPoint>::new();
+        let mut target_outpoints =
+            HashSet::<OutPoint>::new();
 
         for unit in 0..=budget.max_events {
-            let psbt_bytes =
-                load_psbt(substrate, activation, network, unit)?;
+            let psbt_bytes = load_psbt(
+                substrate,
+                activation,
+                network,
+                unit,
+            )?;
 
             let psbt =
                 Psbt::deserialize(&psbt_bytes).map_err(|error| {
@@ -297,22 +540,26 @@ impl BitcoinEventBlock {
 
             for (vout, output) in transaction.output.iter().enumerate() {
                 if output.script_pubkey.as_bytes() == target_script {
-                    target_outpoints.insert(OutPoint::new(
-                        txid,
-                        vout as u32,
-                    ));
+                    let vout = u32::try_from(vout).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Bitcoin output index does not fit u32",
+                        )
+                    })?;
+
+                    target_outpoints.insert(
+                        OutPoint::new(txid, vout),
+                    );
                 }
             }
         }
 
-        // Include matching outputs from unconfirmed parent transactions.
         for (txid, entry) in &mempool.transactions {
             for output in &entry.payload.outputs {
                 if output.script_pubkey.as_bytes() == target_script {
-                    target_outpoints.insert(OutPoint::new(
-                        *txid,
-                        output.vout,
-                    ));
+                    target_outpoints.insert(
+                        OutPoint::new(*txid, output.vout),
+                    );
                 }
             }
         }
@@ -340,18 +587,17 @@ impl BitcoinEventBlock {
                 continue;
             }
 
-            // fee_mass is u128 QTM mass. Convert safely to u64 before
-            // applying the project's mass-to-satoshi conversion.
-            let fee_mass = u64::try_from(mempool_entry.fee_mass).map_err(
-                |_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "mempool fee mass for transaction {txid} exceeds u64"
-                        ),
-                    )
-                },
-            )?;
+            let fee_mass =
+                u64::try_from(mempool_entry.fee_mass).map_err(
+                    |_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "mempool fee mass for transaction {txid} exceeds u64"
+                            ),
+                        )
+                    },
+                )?;
 
             entries.push(BitcoinMempoolEntry {
                 tx_hash: *txid,
@@ -363,6 +609,109 @@ impl BitcoinEventBlock {
         entries.sort_by_key(|entry| entry.tx_hash);
 
         Ok(entries)
+    }
+
+    /// Electrum: blockchain.scripthash.listunspent
+    ///
+    /// Lists every unspent output paying to this script across the
+    /// persisted PSBT submissions in the inclusive budget range.
+    ///
+    /// Outputs spent by any input in the scanned submissions are excluded.
+    pub fn blockchain_scripthash_list_unspent(
+        &self,
+        substrate: &str,
+    ) -> io::Result<Vec<BitcoinUnspentEntry>> {
+        let activation = self.pipeline.activation();
+        let network = self.pipeline.network();
+
+        let budget = load_budget(
+            substrate,
+            activation,
+            network,
+        )?;
+
+        let script = self
+            .blockchain_script_pubkey()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Bitcoin script derivation failed: {error}"
+                    ),
+                )
+            })?;
+
+        let target_script = script.as_bytes();
+
+        let mut spent_outpoints =
+            HashSet::<OutPoint>::new();
+
+        let mut candidates =
+            Vec::<BitcoinUnspentEntry>::new();
+
+        for unit in 0..=budget.max_events {
+            let psbt_bytes = load_psbt(
+                substrate,
+                activation,
+                network,
+                unit,
+            )?;
+
+            let psbt =
+                Psbt::deserialize(&psbt_bytes).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "failed to deserialize PSBT for submission {unit}: {error}"
+                        ),
+                    )
+                })?;
+
+            let transaction = &psbt.unsigned_tx;
+            let txid = transaction.compute_txid();
+
+            for input in &transaction.input {
+                spent_outpoints.insert(input.previous_output);
+            }
+
+            for (vout, output) in transaction.output.iter().enumerate() {
+                if output.script_pubkey.as_bytes() != target_script {
+                    continue;
+                }
+
+                let tx_pos = u32::try_from(vout).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Bitcoin output index does not fit u32",
+                    )
+                })?;
+
+                candidates.push(BitcoinUnspentEntry {
+                    tx_hash: txid,
+                    tx_pos,
+                    height: 0,
+                    value: output.value.to_sat(),
+                });
+            }
+        }
+
+        let mut unspent = candidates
+            .into_iter()
+            .filter(|output| {
+                !spent_outpoints.contains(&OutPoint::new(
+                    output.tx_hash,
+                    output.tx_pos,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        unspent.sort_by(|left, right| {
+            left.tx_hash
+                .cmp(&right.tx_hash)
+                .then_with(|| left.tx_pos.cmp(&right.tx_pos))
+        });
+
+        Ok(unspent)
     }
 
     #[inline(always)]
