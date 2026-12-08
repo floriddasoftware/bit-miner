@@ -80,7 +80,6 @@ pub struct MempoolEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MempoolInsertError {
-    NonEmptyScriptSig,
     InputPayloadMismatch,
     OutputPayloadMismatch,
     ConflictingInput {
@@ -92,12 +91,6 @@ pub enum MempoolInsertError {
 impl fmt::Display for MempoolInsertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonEmptyScriptSig => {
-                write!(
-                    f,
-                    "native SegWit mempool input has a non-empty scriptSig"
-                )
-            }
             Self::InputPayloadMismatch => {
                 write!(
                     f,
@@ -138,17 +131,7 @@ impl BitcoinMempool {
         manifold: &QuantPerm,
         delta: u128,
     ) -> Result<Txid, MempoolInsertError> {
-        // Native SegWit inputs must not use scriptSig
-        // to carry unlocking data.
-        if transaction
-            .input
-            .iter()
-            .any(|input| !input.script_sig.is_empty())
-        {
-            return Err(MempoolInsertError::NonEmptyScriptSig);
-        }
-
-        // Bind the payload to the exact transaction.
+        // Bind the payload to the exact transaction across all input/output types.
         if payload.inputs.len() != transaction.input.len()
             || !payload
                 .inputs
