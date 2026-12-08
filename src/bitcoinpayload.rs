@@ -1,6 +1,10 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+};
 
-use bitcoin::Txid;
+use bitcoin::{OutPoint, Transaction, Txid};
 use qtm_graph::graph::frame::Depth;
 use quantom_value::{QuantPerm, Retain};
 
@@ -57,32 +61,155 @@ pub struct BitcoinWallet {
     pub addresses: Vec<String>,
 }
 
+/// Electrum blockchain.scripthash.get_mempool response entry.
+/// `fee` is denominated in satoshis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinMempoolEntry {
+    pub tx_hash: Txid,
+    pub height: i32,
+    pub fee: u64,
+}
+
+/// Internal mempool transaction.
+/// `fee_mass` is QTM mass, not Bitcoin satoshis.
 #[derive(Clone, Debug)]
 pub struct MempoolEntry {
     pub payload: BitcoinPayload,
-    pub fee: u128,
+    pub fee_mass: u128,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MempoolInsertError {
+    NonEmptyScriptSig,
+    InputPayloadMismatch,
+    OutputPayloadMismatch,
+    ConflictingInput {
+        outpoint: OutPoint,
+        existing_txid: Txid,
+    },
+}
+
+impl fmt::Display for MempoolInsertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonEmptyScriptSig => {
+                write!(
+                    f,
+                    "native SegWit mempool input has a non-empty scriptSig"
+                )
+            }
+            Self::InputPayloadMismatch => {
+                write!(
+                    f,
+                    "Bitcoin payload inputs do not match the transaction"
+                )
+            }
+            Self::OutputPayloadMismatch => {
+                write!(
+                    f,
+                    "Bitcoin payload outputs do not match the transaction"
+                )
+            }
+            Self::ConflictingInput {
+                outpoint,
+                existing_txid,
+            } => write!(
+                f,
+                "mempool input conflict: {outpoint} is already spent by {existing_txid}"
+            ),
+        }
+    }
+}
+
+impl Error for MempoolInsertError {}
 
 #[derive(Clone, Debug, Default)]
 pub struct BitcoinMempool {
     pub transactions: HashMap<Txid, MempoolEntry>,
+    pub spent_outpoints: HashMap<OutPoint, Txid>,
 }
 
 impl BitcoinMempool {
-    #[inline(always)]
+    #[inline]
     pub fn insert(
         &mut self,
-        txid: Txid,
+        transaction: &Transaction,
         payload: BitcoinPayload,
         manifold: &QuantPerm,
         delta: u128,
-    ) -> Option<MempoolEntry> {
-        let fee = payload.fee_mass(manifold, delta);
+    ) -> Result<Txid, MempoolInsertError> {
+        // Native SegWit inputs must not use scriptSig
+        // to carry unlocking data.
+        if transaction
+            .input
+            .iter()
+            .any(|input| !input.script_sig.is_empty())
+        {
+            return Err(MempoolInsertError::NonEmptyScriptSig);
+        }
+
+        // Bind the payload to the exact transaction.
+        if payload.inputs.len() != transaction.input.len()
+            || !payload
+                .inputs
+                .iter()
+                .map(|input| &input.txin)
+                .eq(transaction.input.iter())
+        {
+            return Err(MempoolInsertError::InputPayloadMismatch);
+        }
+
+        if payload.outputs.len() != transaction.output.len()
+            || payload
+                .outputs
+                .iter()
+                .zip(transaction.output.iter())
+                .enumerate()
+                .any(|(index, (payload_output, tx_output))| {
+                    payload_output.vout != index as u32
+                        || payload_output.value != tx_output.value.to_sat()
+                        || payload_output.script_pubkey != tx_output.script_pubkey
+                })
+        {
+            return Err(MempoolInsertError::OutputPayloadMismatch);
+        }
+
+        // Txid is the sole mempool identity.
+        let txid = transaction.compute_txid();
+
+        // Repeated insertion does not create or replace an entry.
+        if self.transactions.contains_key(&txid) {
+            return Ok(txid);
+        }
+
+        // Reject double-spends already represented in this mempool.
+        for input in &transaction.input {
+            if let Some(existing_txid) =
+                self.spent_outpoints.get(&input.previous_output)
+            {
+                return Err(MempoolInsertError::ConflictingInput {
+                    outpoint: input.previous_output,
+                    existing_txid: *existing_txid,
+                });
+            }
+        }
+
+        let fee_mass = payload.fee_mass(manifold, delta);
+
+        for input in &transaction.input {
+            self.spent_outpoints
+                .insert(input.previous_output, txid);
+        }
 
         self.transactions.insert(
             txid,
-            MempoolEntry { payload, fee },
-        )
+            MempoolEntry {
+                payload,
+                fee_mass,
+            },
+        );
+
+        Ok(txid)
     }
 
     #[inline(always)]
@@ -92,12 +219,29 @@ impl BitcoinMempool {
 
     #[inline(always)]
     pub fn remove(&mut self, txid: &Txid) -> Option<MempoolEntry> {
-        self.transactions.remove(txid)
+        let entry = self.transactions.remove(txid)?;
+
+        for input in &entry.payload.inputs {
+            let outpoint = input.outpoint();
+
+            if self.spent_outpoints.get(outpoint) == Some(txid) {
+                self.spent_outpoints.remove(outpoint);
+            }
+        }
+
+        Some(entry)
     }
 
     #[inline(always)]
     pub fn contains(&self, txid: &Txid) -> bool {
         self.transactions.contains_key(txid)
+    }
+
+    #[inline(always)]
+    pub fn conflicts_with(&self, payload: &BitcoinPayload) -> bool {
+        payload.inputs.iter().any(|input| {
+            self.spent_outpoints.contains_key(input.outpoint())
+        })
     }
 
     #[inline(always)]
