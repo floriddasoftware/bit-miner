@@ -4,4 +4,10 @@ use qp_hd::{
     qp44::{PQ44Event, QP44Event},
 };
 
-//node = substrate
+use crate::bitcoin_observation_pipeline::{
+    BitcoinObservationPipeline,
+};
+
+pub struct BitcoinEventBlock {
+    pub pipeline: BitcoinObservationPipeline,
+}
