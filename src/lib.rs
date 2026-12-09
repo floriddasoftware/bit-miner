@@ -14,6 +14,10 @@ pub mod bitcoinpayload;
 #[path = "observestream.rs"]
 pub mod observestream;
 
+#[path = "bitcoineventBlock.rs"]
+pub mod bitcoinevent_block;
+
+pub use bitcoinevent_block::BitcoinEventBlock;
 
 #[path = "spend.rs"]
 pub mod spend;
