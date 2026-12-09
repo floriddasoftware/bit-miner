@@ -138,36 +138,43 @@ fn bitcoin_merkle_proof(
 }
 
 
+
 pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
 
-    // The miner's inbound receiver is transferred exactly once.
-    inbound: Option<
-        tokio::sync::mpsc::UnboundedReceiver<WirePacket>
-    >,
+    // Exclusive ownership of the miner's inbound TCP receiver.
+    inbound: tokio::sync::mpsc::UnboundedReceiver<WirePacket>,
 
-    // Packets for other transactions are retained rather than discarded.
+    // Retain packets belonging to other transactions.
     inbound_packets: HashMap<OutPoint, WirePacket>,
 }
 
-
 impl BitcoinEventBlock {
-    
-#[inline(always)]
-pub fn new(
-    mut pipeline: BitcoinObservationPipeline,
-    blockchain: Direction,
-) -> Self {
-    let inbound = pipeline.miner_mut().take_inbound();
+    #[inline(always)]
+    pub fn new(
+        mut pipeline: BitcoinObservationPipeline,
+        blockchain: Direction,
+    ) -> io::Result<Self> {
+        let inbound = pipeline
+            .miner_mut()
+            .take_inbound()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "inbound TCP receiver already taken",
+                )
+            })?;
 
-    Self {
-        pipeline,
-        blockchain,
-        inbound,
-        inbound_packets: HashMap::new(),
+        Ok(Self {
+            pipeline,
+            blockchain,
+            inbound,
+            inbound_packets: HashMap::new(),
+        })
     }
-}
+
+
 
 
     #[inline(always)]
