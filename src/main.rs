@@ -110,9 +110,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .submit(&substrate, activation)?;
 
     let transaction = pipeline
-        .miner_mut()
-        .transaction
-        .take()
+    .miner_mut()
+    .take_transaction()
         .ok_or_else(|| {
             IoError::new(
                 ErrorKind::NotFound,
