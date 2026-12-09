@@ -167,14 +167,15 @@ impl MempoolSpaceStream {
         }
     }
 
-    pub async fn stream(
+    
+    pub async fn process_observation(
         &mut self,
         substrate: &str,
         pipeline: &mut BitcoinObservationPipeline,
+        observation: BitcoinObservation,
         flow: Flow,
-    ) -> ObservationResult<PipelineOutcome> {
-        let BitcoinObservation::Transaction(transaction) =
-            self.next_observation().await?;
+    ) -> PipelineOutcome {
+        let BitcoinObservation::Transaction(transaction) = observation;
 
         let observed =
             ObservedBitcoinTransaction::from_observedtransaction(
@@ -185,7 +186,7 @@ impl MempoolSpaceStream {
         let flow = BitcoinObservationPipeline::capture_flow(flow);
         let authorization = [AuthorizationState::Authorized];
 
-        Ok(refresh(
+        refresh(
             pipeline,
             &self.client,
             substrate,
@@ -193,8 +194,28 @@ impl MempoolSpaceStream {
             flow,
             &authorization,
         )
-        .await)
+        .await
     }
+
+    pub async fn stream(
+        &mut self,
+        substrate: &str,
+        pipeline: &mut BitcoinObservationPipeline,
+        flow: Flow,
+    ) -> ObservationResult<PipelineOutcome> {
+        let observation = self.next_observation().await?;
+
+        Ok(
+            self.process_observation(
+                substrate,
+                pipeline,
+                observation,
+                flow,
+            )
+            .await,
+        )
+    }
+
 
     async fn fill(&mut self) -> ObservationResult<()> {
         let message = self
