@@ -83,10 +83,7 @@ impl Miner {
     }
 
     #[inline(always)]
-    pub fn direction(
-        heritage: Heritage,
-        scale: Scale,
-    ) -> Direction {
+    pub fn direction(heritage: Heritage, scale: Scale) -> Direction {
         Direction::new(heritage, scale)
     }
 
@@ -96,16 +93,19 @@ impl Miner {
     /// those occurrences against the manifold and returns the resulting
     /// Retain value.
     #[inline(always)]
-    pub fn deep(
-        manifold: &QuantPerm,
-        depth: &Depth,
-    ) -> Retain {
+    pub fn deep(manifold: &QuantPerm, depth: &Depth) -> Retain {
         Direction::realize_depth(manifold, depth)
     }
 
     #[inline(always)]
     pub fn transaction(&self) -> Option<&QuantumTransaction> {
         self.transaction.as_ref()
+    }
+
+    /// Transfers ownership of the pending QuantumTransaction.
+    #[inline(always)]
+    pub fn take_transaction(&mut self) -> Option<QuantumTransaction> {
+        self.transaction.take()
     }
 
     #[inline(always)]
@@ -115,37 +115,37 @@ impl Miner {
             .map(|transaction| &transaction.constant)
     }
 
+    /// Creates and retains the initial transaction for an active clip.
+    ///
+    /// The submission root must be an Exile event. Invalid transactions
+    /// are rejected before they are stored in the miner.
     pub fn submit(
         &mut self,
         substrate: &str,
         activation: u64,
     ) -> Result<&PersistedEvent, io::Error> {
         self.clip(substrate).ok_or_else(|| {
-            not_found(format!(
-                "active clip not found: {substrate}",
-            ))
+            not_found(format!("active clip not found: {substrate}"))
         })?;
 
-        self.transaction = Some(
-            QuantumTransaction::send(
-                substrate,
-                activation,
-            ),
-        );
+        let transaction = QuantumTransaction::send(substrate, activation);
 
-        let constant = &self
-            .transaction
-            .as_ref()
-            .expect("transaction initialized")
-            .constant;
-
-        if !matches!(constant, PersistedEvent::Exile(_)) {
+        if !matches!(
+            &transaction.constant,
+            PersistedEvent::Exile(_)
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "submission root must resolve to an exile constant",
             ));
         }
 
-        Ok(constant)
+        self.transaction = Some(transaction);
+
+        Ok(&self
+            .transaction
+            .as_ref()
+            .expect("validated transaction initialized")
+            .constant)
     }
 }
