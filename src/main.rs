@@ -59,29 +59,46 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let activation = args
         .get(1)
-        .ok_or("missing activation")?
+        .ok_or_else(|| {
+            IoError::new(ErrorKind::InvalidInput, "missing activation")
+        })?
         .parse::<u64>()?;
 
     let substrate = args
         .get(2)
-        .ok_or("missing substrate")?
+        .ok_or_else(|| {
+            IoError::new(ErrorKind::InvalidInput, "missing substrate")
+        })?
         .clone();
 
     let network = args
         .get(3)
-        .ok_or("missing network")?
+        .ok_or_else(|| {
+            IoError::new(ErrorKind::InvalidInput, "missing network")
+        })?
         .clone();
 
     let flow_argument = args
         .get(4)
-        .ok_or("missing flow: expected receive or change:<delta>")?
+        .ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidInput,
+                "missing flow: expected receive or change:<delta>",
+            )
+        })?
         .clone();
 
     // Create the observation pipeline.
+    // Explicitly coerce SettlementError into the main error type.
     let mut pipeline = BitcoinObservationPipeline::new(
         activation,
         &substrate,
         &network,
+    )
+    .map_err(
+        |error| -> Box<dyn Error + Send + Sync> {
+            Box::new(error)
+        },
     )?;
 
     // Establish the pre-receive Exile direction.
@@ -107,10 +124,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         PersistedEvent::Exile(event) => event.heritage,
 
         _ => {
-            return Err(Box::new(IoError::new(
-                ErrorKind::InvalidData,
-                "initial miner constant is not a pre-receive Exile event",
-            )));
+            let error: Box<dyn Error + Send + Sync> =
+                Box::new(IoError::new(
+                    ErrorKind::InvalidData,
+                    "initial miner constant is not a pre-receive Exile event",
+                ));
+
+            return Err(error);
         }
     };
 
