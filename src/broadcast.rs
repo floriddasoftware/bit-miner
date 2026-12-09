@@ -1101,6 +1101,90 @@ async fn electrum_broadcast_endpoint(
     }
 }
 
+
+/// Electrum:
+/// blockchain.transaction.broadcast(raw_tx)
+///
+/// Broadcasts the supplied signed Bitcoin transaction and waits for
+/// an Electrum server to accept it.
+///
+/// The transaction is deserialized locally to establish its canonical
+/// txid. The existing Electrum relay implementation verifies that
+/// the server returns this exact txid.
+///
+/// Returns the accepted transaction ID, never merely a queued txid.
+pub async fn blockchain_transaction_broadcast(
+    raw_tx: &str,
+) -> Result<Txid, String> {
+    if raw_tx.trim().is_empty() {
+        return Err(
+            "raw Bitcoin transaction is empty".to_owned()
+        );
+    }
+
+    // Decode the supplied signed transaction.
+    let raw_bytes = hex::decode(raw_tx).map_err(|error| {
+        format!(
+            "invalid raw Bitcoin transaction hex: {}",
+            error
+        )
+    })?;
+
+    // Consensus-deserialize the complete transaction, including witness.
+    let transaction: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&raw_bytes).map_err(
+            |error| {
+                format!(
+                    "Bitcoin transaction deserialization failed: {}",
+                    error
+                )
+            },
+        )?;
+
+    if transaction.input.is_empty() {
+        return Err(
+            "Bitcoin transaction has no inputs".to_owned()
+        );
+    }
+
+    if transaction.output.is_empty() {
+        return Err(
+            "Bitcoin transaction has no outputs".to_owned()
+        );
+    }
+
+    // Establish the authoritative Bitcoin transaction identity.
+    let expected_txid = transaction.compute_txid();
+
+    // Configure TLS for the Electrum endpoints.
+    let tls = Arc::new(electrum_tls_config());
+
+    // Await actual Electrum acceptance.
+    //
+    // electrum_broadcast_transaction:
+    // - attempts the configured Electrum endpoints;
+    // - sends blockchain.transaction.broadcast;
+    // - checks the returned txid against expected_txid;
+    // - returns an error if no endpoint accepts the transaction.
+    electrum_broadcast_transaction(
+        transaction,
+        tls,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "Electrum rejected or failed to relay transaction {}: {}",
+            expected_txid,
+            error
+        )
+    })?;
+
+    // Reaching this point means an Electrum endpoint accepted
+    // the transaction and returned the expected txid.
+    Ok(expected_txid)
+}
+
+
 async fn electrum_exchange<S>(
     stream: S,
     raw_transaction: Arc<str>,
