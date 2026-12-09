@@ -205,11 +205,16 @@ impl BitcoinEventBlock {
         Qtm::derive_coordinate(self.blockchain_state())
     }
 
-    pub fn blockchain_public_key_hash(
-        &self,
-    ) -> Result<bitcoin::WPubkeyHash, Box<dyn Error + Send + Sync>> {
-        bit_block::public_key_hash(self.blockchain_coordinate())
-    }
+    
+pub fn blockchain_public_key_hash(
+    &self,
+) -> Result<bitcoin::WPubkeyHash, Box<dyn Error + Send + Sync>> {
+    let (_, public_key_hash) =
+        bit_block::derive_public_key(self.blockchain_coordinate())?;
+
+    Ok(public_key_hash)
+}
+
 
     pub fn blockchain_script_pubkey(
         &self,
@@ -741,11 +746,15 @@ impl BitcoinEventBlock {
     }
     
     
+
 /// Electrum:
 /// blockchain.transaction.broadcast(raw_tx)
 ///
 /// The supplied raw transaction is accepted only when every output
 /// is corroborated by the miner's inbound WirePacket stream.
+///
+/// Each inbound packet carries its authoritative OutPoint.
+/// The transaction's txid and output index are used to match it.
 ///
 /// The actual relay is performed by the Electrum broadcaster.
 /// Returns the accepted transaction ID.
@@ -777,30 +786,25 @@ pub async fn blockchain_transaction_broadcast(
             },
         )?;
 
-    if transaction.input.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Bitcoin transaction has no inputs",
-        ));
-    }
-
+    // Outputs must exist because inbound corroboration is output-based.
     if transaction.output.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Bitcoin transaction has no outputs",
+            "Bitcoin transaction has no outputs to corroborate",
         ));
     }
 
     let txid = transaction.compute_txid();
 
-    let receiver = self.inbound.as_mut().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotConnected,
-            "miner inbound receiver is unavailable or has already been taken",
-        )
-    })?;
+    // BitcoinEventBlock exclusively owns the taken inbound receiver.
+    // Borrow the receiver and packet cache independently.
+    let Self {
+        inbound: receiver,
+        inbound_packets,
+        ..
+    } = self;
 
-    // Require one matching inbound packet for every transaction output.
+    // Corroborate every transaction output against its inbound OutPoint.
     for (vout, output) in transaction.output.iter().enumerate() {
         let vout = u32::try_from(vout).map_err(|_| {
             io::Error::new(
@@ -811,66 +815,63 @@ pub async fn blockchain_transaction_broadcast(
 
         let outpoint = OutPoint::new(txid, vout);
 
-        // Reuse a packet already received for this transaction.
-        if let Some(packet) = self.inbound_packets.remove(&outpoint) {
-            Self::verify_broadcast_packet(
-                &packet,
-                output.value.to_sat(),
-                &output.script_pubkey,
-            )?;
+        // Reuse an already received packet for this OutPoint.
+        let packet = if let Some(packet) =
+            inbound_packets.remove(&outpoint)
+        {
+            packet
+        } else {
+            // Wait for the corresponding authoritative inbound packet.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                async {
+                    loop {
+                        let packet = receiver.recv().await.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "miner inbound packet channel disconnected",
+                            )
+                        })?;
 
-            continue;
-        }
+                        // Match by the packet's actual OutPoint.
+                        if packet.outpoint == outpoint {
+                            return Ok::<WirePacket, io::Error>(packet);
+                        }
 
-        // Wait for the corresponding authoritative inbound packet.
-        let packet = tokio::time::timeout(
-            Duration::from_secs(5),
-            async {
-                loop {
-                    let packet = receiver.recv().await.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "miner inbound packet channel disconnected",
-                        )
-                    })?;
+                        // Reject contradictory output metadata for this txid.
+                        if packet.txid() == txid {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unexpected inbound output index {} for transaction {}",
+                                    packet.vout(),
+                                    txid,
+                                ),
+                            ));
+                        }
 
-                    if packet.outpoint == outpoint {
-                        return Ok::<WirePacket, io::Error>(packet);
+                        // Preserve packets belonging to other transactions.
+                        inbound_packets.insert(
+                            packet.outpoint,
+                            packet,
+                        );
                     }
-
-                    // Reject contradictory metadata for the requested
-                    // transaction instead of silently accepting it.
-                    if packet.txid() == txid {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "unexpected inbound output index {} for transaction {}",
-                                packet.vout(),
-                                txid,
-                            ),
-                        ));
-                    }
-
-                    // Preserve unrelated packets for later broadcasts.
-                    self.inbound_packets.insert(
-                        packet.outpoint,
-                        packet,
-                    );
-                }
-            },
-        )
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for authoritative inbound output {} of transaction {}",
-                    vout,
-                    txid,
-                ),
+                },
             )
-        })??;
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for inbound OutPoint {}:{}",
+                        txid,
+                        vout,
+                    ),
+                )
+            })??
+        };
 
+        // Verify the packet's output against the supplied transaction.
         Self::verify_broadcast_packet(
             &packet,
             output.value.to_sat(),
@@ -878,8 +879,8 @@ pub async fn blockchain_transaction_broadcast(
         )?;
     }
 
-    // All transaction outputs now match the miner's inbound records.
-    // Relay the signed transaction and wait for Electrum acceptance.
+    // Every transaction output has now been corroborated by inbound data.
+    // Relay the original signed transaction through Electrum.
     let accepted_txid =
         crate::broadcast::blockchain_transaction_broadcast(raw_tx)
             .await
@@ -896,7 +897,9 @@ pub async fn blockchain_transaction_broadcast(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Electrum returned transaction ID {accepted_txid}, expected {txid}"
+                "Electrum returned transaction ID {}, expected {}",
+                accepted_txid,
+                txid,
             ),
         ));
     }
