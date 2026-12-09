@@ -1,9 +1,13 @@
+
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::TryFrom,
     error::Error,
     io,
+    time::Duration,
 };
+
+use crate::broadcast::WirePacket;
 
 use bitcoin::{
     hashes::{sha256, sha256d, Hash},
@@ -134,22 +138,38 @@ fn bitcoin_merkle_proof(
     Ok((level[0], proof))
 }
 
+
 pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
+
+    // The miner's inbound receiver is transferred exactly once.
+    inbound: Option<
+        tokio::sync::mpsc::UnboundedReceiver<WirePacket>
+    >,
+
+    // Packets for other transactions are retained rather than discarded.
+    inbound_packets: HashMap<OutPoint, WirePacket>,
 }
 
+
 impl BitcoinEventBlock {
-    #[inline(always)]
-    pub fn new(
-        pipeline: BitcoinObservationPipeline,
-        blockchain: Direction,
-    ) -> Self {
-        Self {
-            pipeline,
-            blockchain,
-        }
+    
+#[inline(always)]
+pub fn new(
+    mut pipeline: BitcoinObservationPipeline,
+    blockchain: Direction,
+) -> Self {
+    let inbound = pipeline.miner_mut().take_inbound();
+
+    Self {
+        pipeline,
+        blockchain,
+        inbound,
+        inbound_packets: HashMap::new(),
     }
+}
+
 
     #[inline(always)]
     pub fn blockchain(&self) -> &Direction {
@@ -713,6 +733,212 @@ impl BitcoinEventBlock {
 
         Ok(unspent)
     }
+    
+    
+/// Electrum:
+/// blockchain.transaction.broadcast(raw_tx)
+///
+/// The supplied raw transaction is accepted only when every output
+/// is corroborated by the miner's inbound WirePacket stream.
+///
+/// The actual relay is performed by the Electrum broadcaster.
+/// Returns the accepted transaction ID.
+pub async fn blockchain_transaction_broadcast(
+    &mut self,
+    raw_tx: &str,
+) -> io::Result<Txid> {
+    if raw_tx.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "raw Bitcoin transaction is empty",
+        ));
+    }
+
+    let raw_bytes = hex::decode(raw_tx).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid raw transaction hex: {error}"),
+        )
+    })?;
+
+    let transaction: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&raw_bytes).map_err(
+            |error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Bitcoin transaction: {error}"),
+                )
+            },
+        )?;
+
+    if transaction.input.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Bitcoin transaction has no inputs",
+        ));
+    }
+
+    if transaction.output.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Bitcoin transaction has no outputs",
+        ));
+    }
+
+    let txid = transaction.compute_txid();
+
+    let receiver = self.inbound.as_mut().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "miner inbound receiver is unavailable or has already been taken",
+        )
+    })?;
+
+    // Require one matching inbound packet for every transaction output.
+    for (vout, output) in transaction.output.iter().enumerate() {
+        let vout = u32::try_from(vout).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bitcoin output index exceeds u32",
+            )
+        })?;
+
+        let outpoint = OutPoint::new(txid, vout);
+
+        // Reuse a packet already received for this transaction.
+        if let Some(packet) = self.inbound_packets.remove(&outpoint) {
+            Self::verify_broadcast_packet(
+                &packet,
+                output.value.to_sat(),
+                &output.script_pubkey,
+            )?;
+
+            continue;
+        }
+
+        // Wait for the corresponding authoritative inbound packet.
+        let packet = tokio::time::timeout(
+            Duration::from_secs(5),
+            async {
+                loop {
+                    let packet = receiver.recv().await.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "miner inbound packet channel disconnected",
+                        )
+                    })?;
+
+                    if packet.outpoint == outpoint {
+                        return Ok::<WirePacket, io::Error>(packet);
+                    }
+
+                    // Reject contradictory metadata for the requested
+                    // transaction instead of silently accepting it.
+                    if packet.txid() == txid {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unexpected inbound output index {} for transaction {}",
+                                packet.vout(),
+                                txid,
+                            ),
+                        ));
+                    }
+
+                    // Preserve unrelated packets for later broadcasts.
+                    self.inbound_packets.insert(
+                        packet.outpoint,
+                        packet,
+                    );
+                }
+            },
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for authoritative inbound output {} of transaction {}",
+                    vout,
+                    txid,
+                ),
+            )
+        })??;
+
+        Self::verify_broadcast_packet(
+            &packet,
+            output.value.to_sat(),
+            &output.script_pubkey,
+        )?;
+    }
+
+    // All transaction outputs now match the miner's inbound records.
+    // Relay the signed transaction and wait for Electrum acceptance.
+    let accepted_txid =
+        crate::broadcast::blockchain_transaction_broadcast(raw_tx)
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!(
+                        "Electrum transaction broadcast failed: {error}"
+                    ),
+                )
+            })?;
+
+    if accepted_txid != txid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Electrum returned transaction ID {accepted_txid}, expected {txid}"
+            ),
+        ));
+    }
+
+    println!(
+        "electrum_index=broadcast_accepted txid={} outputs={}",
+        txid,
+        transaction.output.len(),
+    );
+
+    Ok(txid)
+}
+
+/// Verifies that an inbound miner packet describes the exact
+/// corresponding output in the signed transaction.
+#[inline]
+fn verify_broadcast_packet(
+    packet: &WirePacket,
+    expected_value: u64,
+    expected_script: &ScriptBuf,
+) -> io::Result<()> {
+    if packet.value != expected_value {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "inbound output value mismatch: txid={} vout={} expected={} received={}",
+                packet.txid(),
+                packet.vout(),
+                expected_value,
+                packet.value,
+            ),
+        ));
+    }
+
+    if packet.script_pubkey != *expected_script {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "inbound output script mismatch: txid={} vout={}",
+                packet.txid(),
+                packet.vout(),
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 
     #[inline(always)]
     pub fn pipeline(&self) -> &BitcoinObservationPipeline {
