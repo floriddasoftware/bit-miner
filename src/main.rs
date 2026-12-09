@@ -3,9 +3,16 @@ use std::{
     io::{Error as IoError, ErrorKind},
 };
 
-use qp_hd::qp44::Flow;
+use qp_hd::{
+    qp44::Flow,
+    PersistedEvent,
+};
+
+use qtm_graph::graph::scale::Scale;
 
 use bit_miner::{
+    bitcoinevent_block::BitcoinEventBlock,
+    miner::Miner,
     observestream::{
         MempoolSpaceStream,
         MempoolStreamMode,
@@ -67,29 +74,61 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let flow_argument = args
         .get(4)
-        .ok_or(
-            "missing flow: expected receive or change:<delta>"
-        )?
+        .ok_or("missing flow: expected receive or change:<delta>")?
         .clone();
 
+    // Create the observation pipeline.
     let mut pipeline = BitcoinObservationPipeline::new(
         activation,
         &substrate,
         &network,
     )?;
 
-    // Take ownership of the inbound TCP receiver exactly once.
-    let mut inbound = pipeline
+    // Establish the pre-receive Exile direction.
+    //
+    // The Exile constant is the blockchain direction.
+    // The later Receive event remains the post-receive direction.
+    pipeline
         .miner_mut()
-        .take_inbound()
+        .submit(&substrate, activation)?;
+
+    let transaction = pipeline
+        .miner_mut()
+        .transaction
+        .take()
         .ok_or_else(|| {
             IoError::new(
-                ErrorKind::AlreadyExists,
-                "inbound TCP receiver already taken",
+                ErrorKind::NotFound,
+                "miner did not retain its initial QuantumTransaction",
             )
         })?;
 
-    let mut windows = pipeline
+    let sender_heritage = match transaction.constant {
+        PersistedEvent::Exile(event) => event.heritage,
+
+        _ => {
+            return Err(Box::new(IoError::new(
+                ErrorKind::InvalidData,
+                "initial miner constant is not a pre-receive Exile event",
+            )));
+        }
+    };
+
+    let blockchain = Miner::direction(
+        sender_heritage,
+        Scale::Global,
+    );
+
+    // BitcoinEventBlock takes ownership of the pipeline and takes
+    // the inbound TCP receiver exactly once in its constructor.
+    let mut event_block = BitcoinEventBlock::new(
+        pipeline,
+        blockchain,
+    )?;
+
+    // Build render windows from the pipeline now owned by EventBlock.
+    let mut windows = event_block
+        .pipeline()
         .miner()
         .clips()
         .iter()
@@ -108,13 +147,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         for window in &mut windows {
             let substrate = window.substrate.clone();
 
-            // Resolve the caller-supplied flow for this observation.
             let flow = parse_flow(&flow_argument)?;
 
             match stream
                 .stream(
                     &substrate,
-                    &mut pipeline,
+                    event_block.pipeline_mut(),
                     flow,
                 )
                 .await?
@@ -130,8 +168,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         error,
                     );
 
-                    // Explicitly coerce SettlementError into the
-                    // main() error type before returning.
                     let error: Box<dyn Error + Send + Sync> =
                         Box::new(error);
 
