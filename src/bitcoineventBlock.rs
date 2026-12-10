@@ -206,6 +206,13 @@ impl BitcoinEventBlock {
     }
     
     
+#[inline(always)]
+pub fn blockchain_commitment(&self) -> [u8; 32] {
+    Qtm::economy(&self.blockchain.event.heritage).commitment
+}
+
+    
+    
     
 #[inline(always)]
 pub fn previous_eventblock_activation(&self) -> u64 {
