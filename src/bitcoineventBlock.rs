@@ -233,6 +233,25 @@ pub fn previous_eventblock_activation(&self) -> u64 {
 }
 
 
+#[inline(always)]
+pub fn previous_eventblock_commitment(&self) -> [u8; 32] {
+    let transaction = self
+        .pipeline
+        .miner()
+        .transaction
+        .as_ref()
+        .expect("miner transaction not initialized");
+
+    match &transaction.constant {
+        qp_hd::PersistedEvent::Exile(event) => {
+            Qtm::economy(&event.heritage).commitment
+        }
+        qp_hd::PersistedEvent::Transit(_) => {
+            unreachable!("miner transaction constant must be Exile")
+        }
+    }
+}
+
     
 pub fn blockchain_public_key_hash(
     &self,
