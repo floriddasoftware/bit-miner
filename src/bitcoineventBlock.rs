@@ -439,26 +439,60 @@ pub fn bitcoin_block_merkle_root(
     ))
 }
 
-/// Construct the Bitcoin header for this EventBlock.
+/// Construct a new Bitcoin header for this EventBlock.
 ///
-/// The current Bitcoin tip is used only as the parent block hash.
+/// This is a creation-time operation only. The Bitcoin Core tip
+/// is captured as the parent hash and must not be fetched again
+/// when this EventBlock is retrieved through Electrum.
+///
+/// Timestamp is derived from the Direction's EventMap runtime.
 /// The Merkle root comes from this EventBlock's indexed submissions.
-/// No Bitcoin Core mining-template RPC is performed here.
-pub fn bitcoin_block_header(
+pub fn create_bitcoin_block_header(
     &self,
-    substrate: &str,
-    current_tip: BlockHash,
+    bitcoin_client: &BitcoinCoreClient,
     version: Version,
-    time: u32,
     bits: CompactTarget,
     nonce: u32,
 ) -> io::Result<BlockHeader> {
+    let current_tip = bitcoin_client
+        .refresh_tip()
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("failed to fetch Bitcoin Core tip: {error}"),
+            )
+        })?;
+
+    let time = u32::try_from(self.blockchain.eventmap.runtime())
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EventMap runtime does not fit Bitcoin header timestamp",
+            )
+        })?;
+
+    let substrate = self
+        .pipeline
+        .miner()
+        .clips()
+        .first()
+        .filter(|clip| {
+            clip.activation == self.pipeline.activation()
+        })
+        .map(|clip| clip.substrate.as_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "active miner clip not found for this EventBlock",
+            )
+        })?;
+
     let merkle_root =
         self.bitcoin_block_merkle_root(substrate)?;
 
     Ok(BlockHeader {
         version,
-        prev_blockhash: current_tip,
+        prev_blockhash: current_tip.hash,
         merkle_root,
         time,
         bits,
