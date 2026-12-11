@@ -9,9 +9,11 @@ use std::{
 use crate::broadcast::WirePacket;
 
 use bitcoin::{
+    block::{Header as BlockHeader, Version},
     hashes::{sha256, sha256d, Hash},
+    pow::CompactTarget,
     psbt::Psbt,
-    OutPoint, ScriptBuf, Txid,
+    BlockHash, OutPoint, ScriptBuf, TxMerkleNode, Txid,
 };
 
 use qtm_graph::graph::frame::Direction;
@@ -386,6 +388,83 @@ pub fn blockchain_public_key_hash(
             ),
         )
     }
+    
+    
+/// Merkle root for this EventBlock's indexed Bitcoin submissions.
+///
+/// Submission indices are read in ascending order over the inclusive
+/// persisted budget range 0..=max_events.
+pub fn bitcoin_block_merkle_root(
+    &self,
+    substrate: &str,
+) -> io::Result<TxMerkleNode> {
+    let activation = self.pipeline.activation();
+    let network = self.pipeline.network();
+
+    let budget = load_budget(
+        substrate,
+        activation,
+        network,
+    )?;
+
+    let mut txids = Vec::new();
+
+    for submission in 0..=budget.max_events {
+        let psbt_bytes = load_psbt(
+            substrate,
+            activation,
+            network,
+            submission,
+        )?;
+
+        let psbt = Psbt::deserialize(&psbt_bytes).map_err(
+            |error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "failed to deserialize PSBT for submission {submission}: {error}"
+                    ),
+                )
+            },
+        )?;
+
+        txids.push(psbt.unsigned_tx.compute_txid());
+    }
+
+    let (root, _) = bitcoin_merkle_proof(&txids, 0)?;
+
+    Ok(TxMerkleNode::from_raw_hash(
+        root.to_raw_hash(),
+    ))
+}
+
+/// Construct the Bitcoin header for this EventBlock.
+///
+/// The current Bitcoin tip is used only as the parent block hash.
+/// The Merkle root comes from this EventBlock's indexed submissions.
+/// No Bitcoin Core mining-template RPC is performed here.
+pub fn bitcoin_block_header(
+    &self,
+    substrate: &str,
+    current_tip: BlockHash,
+    version: Version,
+    time: u32,
+    bits: CompactTarget,
+    nonce: u32,
+) -> io::Result<BlockHeader> {
+    let merkle_root =
+        self.bitcoin_block_merkle_root(substrate)?;
+
+    Ok(BlockHeader {
+        version,
+        prev_blockhash: current_tip,
+        merkle_root,
+        time,
+        bits,
+        nonce,
+    })
+}
+
 
     pub fn blockchain_scripthash_get_balance(
         &self,
