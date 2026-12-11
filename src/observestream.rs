@@ -468,12 +468,10 @@ fn next_persisted_submission(
     Ok(next)
 }
 
-/// Process one observation, resolve and persist input prevouts,
-/// persist the canonical transaction, outputs and WirePackets,
-/// then hand the packets to the QTM broadcaster.
+
+
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
-    mempool_client: &reqwest::Client,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
     flow: CapturedFlow,
@@ -482,7 +480,7 @@ pub async fn refresh(
     let activation = pipeline.activation();
     let network = pipeline.network().to_owned();
 
-    pipeline.miner.clip(substrate).ok_or_else(|| {
+    pipeline.miner().clip(substrate).ok_or_else(|| {
         fail(format!("no active miner clip: substrate={substrate}"))
     })?;
 
@@ -533,7 +531,34 @@ pub async fn refresh(
         .as_ref()
         .ok_or_else(|| fail("finalized settlement has no Bitcoin payload"))?;
 
+    let receipt = finalized
+        .receipt
+        .as_ref()
+        .ok_or_else(|| fail("finalized settlement has no receipt"))?;
+
     let txid = tx.compute_txid();
+
+    let mempool_txid = pipeline
+        .miner_mut()
+        .mempool_mut()
+        .insert(
+            tx,
+            payload.clone(),
+            &receipt.event.heritage.state,
+            receipt.delta(),
+        )
+        .map_err(|error| {
+            fail(format!(
+                "mempool insertion failed: txid={txid}: {error}"
+            ))
+        })?;
+
+    if mempool_txid != txid {
+        return Err(fail(format!(
+            "mempool transaction ID mismatch: expected={txid} inserted={mempool_txid}"
+        )));
+    }
+
     let commitment_hex = hex::encode(commitment);
 
     println!(
@@ -544,55 +569,9 @@ pub async fn refresh(
         confirmations.confirmations,
     );
 
-    // Resolve each input's referenced previous output and persist
-    // the actual previous-output amount in satoshis.
-    let mut previous_transactions = HashMap::<Txid, Transaction>::new();
-    let mut total_input_value_sat = 0u64;
-
-    for (input_index, input) in tx.input.iter().enumerate() {
-        let outpoint = input.previous_output;
-
-        let value = resolve_input_value(
-            mempool_client,
-            outpoint.txid,
-            outpoint.vout,
-            &mut previous_transactions,
-        )
-        .await?;
-
-        total_input_value_sat = total_input_value_sat
-            .checked_add(value)
-            .ok_or_else(|| fail("input value total overflow"))?;
-
-        let witness = input
-            .witness
-            .iter()
-            .map(|item| item.to_vec())
-            .collect::<Vec<_>>();
-
-        persist_input(
-            substrate,
-            activation,
-            &network,
-            submission,
-            input_index,
-            &outpoint.txid.to_string(),
-            outpoint.vout,
-            value,
-            input.script_sig.as_bytes(),
-            &witness,
-            input.sequence.to_consensus_u32(),
-        )
-        .map_err(|error| {
-            fail(format!(
-                "input persistence failed: submission={submission} input={input_index}: {error}"
-            ))
-        })?;
-    }
-
     println!(
-        "bitcoin_inputs=resolved submission={submission} inputs={} total_input_value_sat={total_input_value_sat}",
-        tx.input.len(),
+        "bitcoin_mempool=inserted submission={submission} txid={txid} entries={}",
+        pipeline.miner().mempool().len(),
     );
 
     let transaction_bytes = bitcoin::consensus::serialize(tx);
@@ -636,11 +615,19 @@ pub async fn refresh(
     })?;
 
     let generated = finalized.wire_packets(commitment);
-
     let mut packet_bytes = Vec::new();
 
     for packet in &generated {
         let body = packet.serialize();
+
+        if body.is_empty() {
+            return Err(fail(format!(
+                "WirePacket serialization failed: txid={} vout={}",
+                packet.txid(),
+                packet.vout(),
+            )));
+        }
+
         let len = u32::try_from(body.len())
             .map_err(|error| fail(error.to_string()))?;
 
@@ -675,8 +662,8 @@ pub async fn refresh(
         )));
     }
 
-    // Handover the generated QTM packets; Bitcoin relay remains
-    // the pipeline's separate Electrum responsibility.
+    // Publish through the miner's outbound Broadcaster.
+    // Its inbound receiver is already owned by BitcoinEventBlock.
     for packet in generated.iter().cloned() {
         pipeline.miner().broadcaster.publish(packet);
     }
@@ -701,6 +688,7 @@ pub async fn refresh(
         confirmations,
     )))
 }
+
 
 /// Decode a length-prefixed WirePacket blob.
 pub fn decode_wirepackets(
