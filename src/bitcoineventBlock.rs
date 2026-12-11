@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::broadcast::WirePacket;
+use crate::bitcoinclient::BitcoinCoreClient;
 
 use bitcoin::{
     block::{Header as BlockHeader, Version},
