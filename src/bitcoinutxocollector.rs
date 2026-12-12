@@ -1,5 +1,7 @@
-use bitcoin::Transaction;
+use bitcoin::{Transaction, TxOut};
+use quantom_value::QuantPerm;
 use qp_hd::protocolvalue::Qtm;
+
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
@@ -18,22 +20,20 @@ impl BitcoinUTXOCollector {
     }
 
     #[inline]
- pub fn collect(
-    &self,
-    manifold: &QuantPerm,
-    observed: &ObservedBitcoinTransaction,
-    authorization_states: &[AuthorizationState],
-) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
+    pub fn collect(
+        &self,
+        manifold: &QuantPerm,
+        observed: &ObservedBitcoinTransaction,
+        authorization_states: &[AuthorizationState],
+    ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
-        // Validate the exact observed blockchain transaction.
         if transaction.compute_txid() != observed.txid {
             return Err(SettlementError::Backend(
                 "observed transaction txid does not match its transaction".into(),
             ));
         }
 
-        // Require authorization before collecting the transaction.
         let observation_authorized = authorization_states
             .iter()
             .any(|state| matches!(state, AuthorizationState::Authorized));
@@ -44,7 +44,6 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        // Collect the exact aggregate output value.
         let total_output_value = transaction
             .output
             .iter()
@@ -57,7 +56,10 @@ impl BitcoinUTXOCollector {
                 )
             })?;
 
-        // Preserve every original transaction input as a BitcoinInput.
+        // Derive the output-assignment key from the received manifold.
+        let coordinate = Qtm::derive_coordinate(manifold);
+
+        // Preserve every original transaction input exactly.
         let inputs = transaction
             .input
             .iter()
@@ -65,37 +67,61 @@ impl BitcoinUTXOCollector {
             .map(BitcoinInput::new)
             .collect::<Vec<_>>();
 
-        // Preserve every original transaction output as a BitcoinOutput.
+        // Assign the manifold-derived coordinate to every output.
         let outputs = transaction
             .output
             .iter()
             .enumerate()
-            .map(|(index, output)| {
+            .map(|(index, original)| {
                 let vout = u32::try_from(index).map_err(|_| {
                     SettlementError::Backend(
                         "Bitcoin output index exceeds u32".into(),
                     )
                 })?;
 
-                Ok(BitcoinOutput {
+                let (mut output, _) = BitcoinOutput::new(
+                    manifold,
                     vout,
-                    value: output.value.to_sat(),
-                    script_pubkey: output.script_pubkey.clone(),
-                })
+                    original.value.to_sat(),
+                    original.script_pubkey.clone(),
+                );
+
+                output
+                    .assign(manifold, coordinate)
+                    .map_err(|error| {
+                        SettlementError::Backend(format!(
+                            "Bitcoin output assignment failed at vout={}: {}",
+                            vout, error,
+                        ))
+                    })?;
+
+                Ok(output)
             })
             .collect::<Result<Vec<_>, SettlementError>>()?;
 
-        // Construct the payload from the exact transaction components.
+        // Preserve the original transaction fields and inputs,
+        // replacing only its output scripts with the assigned scripts.
+        let mut collected_transaction = transaction.clone();
+
+        collected_transaction.output = transaction
+            .output
+            .iter()
+            .zip(outputs.iter())
+            .map(|(original, assigned)| TxOut {
+                value: original.value,
+                script_pubkey: assigned.script_pubkey.clone(),
+            })
+            .collect();
+
         let payload = BitcoinPayload::new(inputs, outputs);
 
-        // Preserve the complete original Bitcoin transaction.
-        let collected_transaction = transaction.clone();
-
         println!(
-            "bitcoin_transaction_collector=complete \
-             txid={} inputs={} outputs={} total_output_value_sat={} \
+            "bitcoin_transaction_collector=assigned \
+             observed_txid={} collected_txid={} \
+             inputs={} outputs={} total_output_value_sat={} \
              payload_inputs={} payload_outputs={}",
             observed.txid,
+            collected_transaction.compute_txid(),
             collected_transaction.input.len(),
             collected_transaction.output.len(),
             total_output_value,
