@@ -109,7 +109,6 @@ impl BitcoinObservationPipeline {
         Option<(
             FinalizedSettlement,
             u128,
-            [u8; 32],
             ConfirmationReport,
         )>,
         SettlementError,
@@ -140,10 +139,7 @@ impl BitcoinObservationPipeline {
         })?;
 
         let receive = transaction.receive(substrate, flow.into_flow());
-
         let direction = Miner::direction(receive.heritage, Scale::Global);
-
-        // Keep the received manifold available for output assignment.
         let manifold = &direction.event.heritage.state;
 
         let qtm = Qtm::commit(
@@ -151,23 +147,14 @@ impl BitcoinObservationPipeline {
             direction.event.net_work(),
         );
 
-        let commitment = qtm.commitment;
-
         let locked = LockedStructure {
             dimension: direction.event.dimension(),
             structural_value: direction.event.structural_value(),
         };
 
-        // Collect the observed transaction and assign its outputs
-        // using the coordinate derived from the received manifold.
         let (bitcoin_transaction, total_value_sat, payload) =
-            self.utxo.collect(
-                manifold,
-                &observed,
-                authorization_states,
-            )?;
+            self.utxo.collect(&observed, authorization_states)?;
 
-        // Move the direction heritage only after collection is complete.
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
@@ -195,28 +182,20 @@ impl BitcoinObservationPipeline {
         Ok(Some((
             finalized,
             total_value_sat,
-            commitment,
             confirmations,
         )))
     }
 
-    /// Collects the observed Bitcoin transaction, aggregate output value,
-    /// and assigned BitcoinPayload using the supplied manifold.
     #[inline(always)]
     pub fn bitcoin_transaction(
         &self,
-        manifold: &quantom_value::QuantPerm,
         observed: &ObservedBitcoinTransaction,
         authorization_states: &[AuthorizationState],
     ) -> Result<
         (bitcoin::Transaction, u128, BitcoinPayload),
         SettlementError,
     > {
-        self.utxo.collect(
-            manifold,
-            observed,
-            authorization_states,
-        )
+        self.utxo.collect(observed, authorization_states)
     }
 
     pub fn advance_materialize(
@@ -240,10 +219,15 @@ impl BitcoinObservationPipeline {
             return Ok(None);
         }
 
-        // Validate the original observed transaction independently.
         if observed.transaction.compute_txid() != observed.txid {
             return Err(SettlementError::Backend(
                 "observed transaction txid does not match its transaction".into(),
+            ));
+        }
+
+        if bitcoin_transaction != observed.transaction {
+            return Err(SettlementError::Backend(
+                "collected Bitcoin transaction differs from the observed transaction".into(),
             ));
         }
 
@@ -259,8 +243,6 @@ impl BitcoinObservationPipeline {
             ));
         }
 
-        // Ensure the assigned payload represents every transaction input
-        // and output, without dropping or adding components.
         if payload.input_count() != bitcoin_transaction.input.len() {
             return Err(SettlementError::Backend(format!(
                 "Bitcoin payload input count mismatch: transaction={} payload={}",
@@ -277,7 +259,6 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        // The assigned outputs produce a new transaction identity.
         let txid = bitcoin_transaction.compute_txid();
         let wtxid = bitcoin_transaction.compute_wtxid();
 
@@ -569,7 +550,7 @@ impl CapturedFlow {
     pub fn into_flow(self) -> Flow {
         match self {
             Self::Receive => Flow::Receive,
-            Self::Change(delta) => Self::Change(delta),
+            Self::Change(delta) => Flow::Change(delta),
         }
     }
 }
