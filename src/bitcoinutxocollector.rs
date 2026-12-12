@@ -1,6 +1,4 @@
 use bitcoin::Transaction;
-use quantom_value::QuantPerm;
-use qp_hd::protocolvalue::Qtm;
 
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
@@ -22,7 +20,6 @@ impl BitcoinUTXOCollector {
     #[inline]
     pub fn collect(
         &self,
-        manifold: &QuantPerm,
         observed: &ObservedBitcoinTransaction,
         authorization_states: &[AuthorizationState],
     ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
@@ -54,8 +51,6 @@ impl BitcoinUTXOCollector {
             )
         })?;
 
-        let coordinate = Qtm::derive_coordinate(manifold);
-
         let inputs = transaction.input.iter()
             .cloned()
             .map(BitcoinInput::new)
@@ -63,42 +58,23 @@ impl BitcoinUTXOCollector {
 
         let outputs = transaction.output.iter()
             .enumerate()
-            .map(|(index, original)| {
+            .map(|(index, output)| {
                 let vout = u32::try_from(index).map_err(|_| {
                     SettlementError::Backend(
                         "Bitcoin output index exceeds u32".into(),
                     )
                 })?;
 
-                let (mut output, _) = BitcoinOutput::new(
-                    manifold,
+                Ok(BitcoinOutput {
                     vout,
-                    original.value.to_sat(),
-                    original.script_pubkey.clone(),
-                );
-
-                output.assign(manifold, coordinate).map_err(|error| {
-                    SettlementError::Backend(format!(
-                        "output assignment failed at vout={vout}: {error}"
-                    ))
-                })?;
-
-                Ok(output)
+                    value: output.value.to_sat(),
+                    script_pubkey: output.script_pubkey.clone(),
+                })
             })
             .collect::<Result<Vec<_>, SettlementError>>()?;
 
-        let mut collected_transaction = transaction.clone();
-
-        for (original, assigned) in collected_transaction
-            .output
-            .iter_mut()
-            .zip(&outputs)
-        {
-            original.script_pubkey = assigned.script_pubkey.clone();
-        }
-
         let payload = BitcoinPayload::new(inputs, outputs);
 
-        Ok((collected_transaction, total_output_value, payload))
+        Ok((transaction.clone(), total_output_value, payload))
     }
 }
