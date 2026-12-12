@@ -22,7 +22,6 @@ use tokio_tungstenite::{
 use qp_hd::{
     commands::{
         load_budget,
-        persist_input,
         persist_outputs,
         persist_psbt,
         persist_wirepackets,
@@ -167,34 +166,33 @@ impl MempoolSpaceStream {
         }
     }
 
-    
     pub async fn process_observation(
-    &mut self,
-    substrate: &str,
-    pipeline: &mut BitcoinObservationPipeline,
-    observation: BitcoinObservation,
-    flow: Flow,
-) -> PipelineOutcome {
-    let BitcoinObservation::Transaction(transaction) = observation;
+        &mut self,
+        substrate: &str,
+        pipeline: &mut BitcoinObservationPipeline,
+        observation: BitcoinObservation,
+        flow: Flow,
+    ) -> PipelineOutcome {
+        let BitcoinObservation::Transaction(transaction) = observation;
 
-    let observed =
-        ObservedBitcoinTransaction::from_observedtransaction(
-            transaction,
-            self.source,
-        );
+        let observed =
+            ObservedBitcoinTransaction::from_observedtransaction(
+                transaction,
+                self.source,
+            );
 
-    let flow = BitcoinObservationPipeline::capture_flow(flow);
-    let authorization = [AuthorizationState::Authorized];
+        let flow = BitcoinObservationPipeline::capture_flow(flow);
+        let authorization = [AuthorizationState::Authorized];
 
-    refresh(
-        pipeline,
-        substrate,
-        observed,
-        flow,
-        &authorization,
-    )
-    .await
-}
+        refresh(
+            pipeline,
+            substrate,
+            observed,
+            flow,
+            &authorization,
+        )
+        .await
+    }
 
     pub async fn stream(
         &mut self,
@@ -214,7 +212,6 @@ impl MempoolSpaceStream {
             .await,
         )
     }
-
 
     async fn fill(&mut self) -> ObservationResult<()> {
         let message = self
@@ -338,9 +335,6 @@ async fn fetch_decode(
 }
 
 /// Resolve the value of an input's referenced previous transaction output.
-///
-/// The outpoint identifies the previous transaction and output index.
-/// The actual amount is stored in that previous transaction's TxOut.
 async fn resolve_input_value(
     client: &reqwest::Client,
     txid: Txid,
@@ -411,10 +405,15 @@ fn submission_counter_file(
         .join(".submission_sequence")
 }
 
+/// Allocate the next zero-based submission index.
+///
+/// The counter file stores the next index to allocate. A missing file starts
+/// at zero. The budget check happens before the counter is persisted.
 fn next_persisted_submission(
     substrate: &str,
     activation: u64,
     network: &str,
+    max_events: u64,
 ) -> Result<u64, SettlementError> {
     static GATES: OnceLock<
         Mutex<HashMap<(String, u64, String), u64>>,
@@ -428,7 +427,7 @@ fn next_persisted_submission(
     let key = (substrate.to_owned(), activation, network.to_owned());
     let path = submission_counter_file(substrate, activation, network);
 
-    let disk = match fs::read_to_string(&path) {
+    let disk_next = match fs::read_to_string(&path) {
         Ok(raw) => raw.trim().parse::<u64>().map_err(|error| {
             fail(format!(
                 "corrupt submission sequence at {}: {error}",
@@ -444,8 +443,15 @@ fn next_persisted_submission(
         }
     };
 
-    let next = disk
-        .max(*gates.get(&key).unwrap_or(&0))
+    let submission = disk_next.max(*gates.get(&key).unwrap_or(&0));
+
+    if submission > max_events {
+        return Err(fail(format!(
+            "submission budget exhausted: submission={submission} max={max_events}"
+        )));
+    }
+
+    let next = submission
         .checked_add(1)
         .ok_or_else(|| fail("submission sequence overflow"))?;
 
@@ -464,10 +470,9 @@ fn next_persisted_submission(
     })?;
 
     gates.insert(key, next);
-    Ok(next)
+
+    Ok(submission)
 }
-
-
 
 pub async fn refresh(
     pipeline: &mut BitcoinObservationPipeline,
@@ -493,26 +498,19 @@ pub async fn refresh(
     let budget = load_budget(substrate, activation, &network)
         .map_err(|error| fail(format!("budget load failed: {error}")))?;
 
-    let submission =
-        next_persisted_submission(substrate, activation, &network)?;
+    let submission = next_persisted_submission(
+        substrate,
+        activation,
+        &network,
+        budget.max_events,
+    )?;
 
-    if submission > budget.max_events {
-        return Err(fail(format!(
-            "submission budget exhausted: submission={submission} max={}",
-            budget.max_events,
-        )));
-    }
-
-    let submission_index = usize::try_from(
-        submission
-            .checked_sub(1)
-            .ok_or_else(|| fail("submission sequence must start at 1"))?,
-    )
-    .map_err(|error| fail(error.to_string()))?;
+    let submission_index = usize::try_from(submission)
+        .map_err(|error| fail(error.to_string()))?;
 
     let source = observed.source;
 
-    let Some((finalized, total_value_sat, commitment, confirmations)) =
+    let Some((finalized, total_value_sat, confirmations)) =
         pipeline.process(
             substrate,
             observed,
@@ -524,16 +522,20 @@ pub async fn refresh(
         return Ok(None);
     };
 
-    let tx = &finalized.transaction;
-    let payload = finalized
-        .payload
-        .as_ref()
-        .ok_or_else(|| fail("finalized settlement has no Bitcoin payload"))?;
-
     let receipt = finalized
         .receipt
         .as_ref()
         .ok_or_else(|| fail("finalized settlement has no receipt"))?;
+
+    let commitment = receipt.event.qtm.commitment;
+    let commitment_hex = hex::encode(commitment);
+
+    let tx = &finalized.transaction;
+
+    let payload = finalized
+        .payload
+        .as_ref()
+        .ok_or_else(|| fail("finalized settlement has no Bitcoin payload"))?;
 
     let txid = tx.compute_txid();
 
@@ -557,8 +559,6 @@ pub async fn refresh(
             "mempool transaction ID mismatch: expected={txid} inserted={mempool_txid}"
         )));
     }
-
-    let commitment_hex = hex::encode(commitment);
 
     println!(
         "bitcoin_observation=processed submission={submission} txid={txid} inputs={} outputs={} total_value_sat={} commitment={commitment_hex} confirmations={}",
@@ -661,8 +661,6 @@ pub async fn refresh(
         )));
     }
 
-    // Publish through the miner's outbound Broadcaster.
-    // Its inbound receiver is already owned by BitcoinEventBlock.
     for packet in generated.iter().cloned() {
         pipeline.miner().broadcaster.publish(packet);
     }
@@ -688,7 +686,6 @@ pub async fn refresh(
     )))
 }
 
-
 /// Decode a length-prefixed WirePacket blob.
 pub fn decode_wirepackets(
     bytes: &[u8],
@@ -709,13 +706,13 @@ pub fn decode_wirepackets(
 
         if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE).contains(&len) {
             return Err(fail(format!(
-                "invalid wire-packet length: {len}"
+                "invalid WirePacket length: {len}"
             )));
         }
 
         let (frame, tail) = tail
             .split_at_checked(len)
-            .ok_or_else(|| fail("truncated wire-packet payload"))?;
+            .ok_or_else(|| fail("truncated WirePacket payload"))?;
 
         packets.push(
             WirePacket::deserialize(frame)
