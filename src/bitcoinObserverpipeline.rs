@@ -152,9 +152,6 @@ impl BitcoinObservationPipeline {
             structural_value: direction.event.structural_value(),
         };
 
-        let (bitcoin_transaction, total_value_sat, payload) =
-            self.utxo.collect(&observed, authorization_states)?;
-
         let event = QP44Event {
             heritage: direction.into_heritage(),
             qtm,
@@ -164,6 +161,32 @@ impl BitcoinObservationPipeline {
         let event_receipt =
             EventReceipt::new(event, SettlementState::Pending, locked)
                 .map_err(|error| SettlementError::Backend(error.to_string()))?;
+
+        if submission == 0 {
+            let Some((
+                finalized,
+                _payload,
+                total_value_sat,
+                confirmations,
+            )) = self.advance_finalized(
+                substrate,
+                event_receipt,
+                observed,
+                submission,
+            )?
+            else {
+                return Ok(None);
+            };
+
+            return Ok(Some((
+                finalized,
+                total_value_sat,
+                confirmations,
+            )));
+        }
+
+        let (bitcoin_transaction, total_value_sat, payload) =
+            self.utxo.collect(&observed, authorization_states)?;
 
         let Some((finalized, total_value_sat, confirmations)) =
             self.advance_materialize(
