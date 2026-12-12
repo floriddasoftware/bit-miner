@@ -22,6 +22,7 @@ use tokio_tungstenite::{
 use qp_hd::{
     commands::{
         load_budget,
+        persist_input,
         persist_outputs,
         persist_psbt,
         persist_wirepackets,
@@ -183,8 +184,10 @@ impl MempoolSpaceStream {
 
         let flow = BitcoinObservationPipeline::capture_flow(flow);
         let authorization = [AuthorizationState::Authorized];
+        let client = self.client.clone();
 
         refresh(
+            &client,
             pipeline,
             substrate,
             observed,
@@ -334,7 +337,10 @@ async fn fetch_decode(
     Ok(bitcoin::consensus::deserialize(&raw)?)
 }
 
-/// Resolve the value of an input's referenced previous transaction output.
+/// Resolve an input value from its referenced previous transaction output.
+///
+/// Previous transactions are cached by txid so multiple inputs spending
+/// outputs from the same transaction require only one source lookup.
 async fn resolve_input_value(
     client: &reqwest::Client,
     txid: Txid,
@@ -475,6 +481,7 @@ fn next_persisted_submission(
 }
 
 pub async fn refresh(
+    client: &reqwest::Client,
     pipeline: &mut BitcoinObservationPipeline,
     substrate: &str,
     observed: ObservedBitcoinTransaction,
@@ -588,6 +595,7 @@ pub async fn refresh(
         ))
     })?;
 
+    // Persist outputs in their original transaction order.
     let outputs = payload
         .outputs
         .iter()
@@ -612,6 +620,53 @@ pub async fn refresh(
             "output persistence failed: submission={submission}: {error}"
         ))
     })?;
+
+    // Persist each original transaction input by its input ordinal.
+    // A coinbase input has a null outpoint and no previous output value.
+    let mut previous_transactions = HashMap::<Txid, Transaction>::new();
+
+    for (input_index, input) in tx.input.iter().enumerate() {
+        let outpoint = input.previous_output;
+
+        if outpoint.is_null() {
+            continue;
+        }
+
+        let input_value = resolve_input_value(
+            client,
+            outpoint.txid,
+            outpoint.vout,
+            &mut previous_transactions,
+        )
+        .await?;
+
+        let previous_txid = outpoint.txid.to_string();
+
+        let witness = input
+            .witness
+            .iter()
+            .map(|item| item.to_vec())
+            .collect::<Vec<_>>();
+
+        persist_input(
+            substrate,
+            activation,
+            &network,
+            submission,
+            input_index,
+            &previous_txid,
+            outpoint.vout,
+            input_value,
+            input.script_sig.as_bytes(),
+            &witness,
+            input.sequence.to_consensus_u32(),
+        )
+        .map_err(|error| {
+            fail(format!(
+                "input persistence failed: submission={submission} input={input_index} outpoint={outpoint}: {error}"
+            ))
+        })?;
+    }
 
     let generated = finalized.wire_packets(commitment);
     let mut packet_bytes = Vec::new();
