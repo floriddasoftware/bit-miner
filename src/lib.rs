@@ -19,6 +19,10 @@ pub mod bitcoinevent_block;
 
 pub use bitcoinevent_block::BitcoinEventBlock;
 
+#[path = "bitcoinclient.rs"]
+pub mod bitcoinclient;
+
+
 #[path = "spend.rs"]
 pub mod spend;
 
