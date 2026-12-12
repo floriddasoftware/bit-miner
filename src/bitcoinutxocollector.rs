@@ -1,5 +1,5 @@
 use bitcoin::Transaction;
-
+use qp_hd::protocolvalue::Qtm;
 use crate::{
     bitcoinoutputqpinput::BitcoinOutput,
     bitcoinpayload::BitcoinPayload,
@@ -18,11 +18,12 @@ impl BitcoinUTXOCollector {
     }
 
     #[inline]
-    pub fn collect(
-        &self,
-        observed: &ObservedBitcoinTransaction,
-        authorization_states: &[AuthorizationState],
-    ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
+ pub fn collect(
+    &self,
+    manifold: &QuantPerm,
+    observed: &ObservedBitcoinTransaction,
+    authorization_states: &[AuthorizationState],
+) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
         // Validate the exact observed blockchain transaction.
