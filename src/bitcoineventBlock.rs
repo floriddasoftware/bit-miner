@@ -220,11 +220,12 @@ pub fn blockchain_commitment(&self) -> [u8; 32] {
 #[inline(always)]
 pub fn previous_eventblock_activation(&self) -> u64 {
     let transaction = self
-        .miner
-        .transaction
-        .as_ref()
-        .expect("miner transaction not initialized");
-
+    .pipeline
+    .miner()
+    .transaction
+    .as_ref()
+    .expect("miner transaction not initialized");
+    
     match &transaction.constant {
         qp_hd::PersistedEvent::Exile(event) => {
             event.heritage.state.activations()
@@ -463,13 +464,25 @@ pub fn create_bitcoin_block_header(
             )
         })?;
 
-    let time = u32::try_from(self.blockchain.eventmap.runtime())
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "EventMap runtime does not fit Bitcoin header timestamp",
-            )
-        })?;
+    let time = self
+    .blockchain
+    .event
+    .runtime()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("EventMap runtime precedes UNIX epoch: {error}"),
+        )
+    })?
+    .as_secs();
+
+let time = u32::try_from(time).map_err(|_| {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "EventMap runtime does not fit Bitcoin header timestamp",
+    )
+})?;
 
     let substrate = self
         .pipeline
