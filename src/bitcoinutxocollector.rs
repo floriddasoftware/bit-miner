@@ -1,4 +1,4 @@
-use bitcoin::{Transaction, TxOut};
+use bitcoin::Transaction;
 use quantom_value::QuantPerm;
 use qp_hd::protocolvalue::Qtm;
 
@@ -79,7 +79,7 @@ impl BitcoinUTXOCollector {
 
                 output.assign(manifold, coordinate).map_err(|error| {
                     SettlementError::Backend(format!(
-                        "Bitcoin output assignment failed at vout={vout}: {error}"
+                        "output assignment failed at vout={vout}: {error}"
                     ))
                 })?;
 
@@ -89,20 +89,16 @@ impl BitcoinUTXOCollector {
 
         let mut collected_transaction = transaction.clone();
 
-        collected_transaction.output = transaction.output.iter()
+        for (original, assigned) in collected_transaction
+            .output
+            .iter_mut()
             .zip(&outputs)
-            .map(|(original, assigned)| TxOut {
-                value: original.value,
-                script_pubkey: assigned.script_pubkey.clone(),
-            })
-            .collect();
+        {
+            original.script_pubkey = assigned.script_pubkey.clone();
+        }
 
         let payload = BitcoinPayload::new(inputs, outputs);
 
-        Ok((
-            collected_transaction,
-            total_output_value,
-            payload,
-        ))
+        Ok((collected_transaction, total_output_value, payload))
     }
 }
