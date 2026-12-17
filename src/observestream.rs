@@ -628,9 +628,6 @@ pub async fn refresh(
         ))
     })?;
 
-    // Persist each original transaction input by its input ordinal.
-    // A coinbase input has a null outpoint and no previous output value.
-    let mut previous_transactions = HashMap::<Txid, Transaction>::new();
 
     for input in &payload.inputs {
     let persisted = &input.persisted;
