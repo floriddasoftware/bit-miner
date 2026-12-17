@@ -17,12 +17,13 @@ impl BitcoinUTXOCollector {
         Self
     }
 
-    #[inline]
-    pub fn collect(
-        &self,
-        observed: &ObservedBitcoinTransaction,
-        authorization_states: &[AuthorizationState],
-    ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
+pub fn collect(
+    &self,
+    observed: &ObservedBitcoinTransaction,
+    authorization_states: &[AuthorizationState],
+    manifold: &QuantPerm,
+    output_assignment_address: &str,
+) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
         if transaction.compute_txid() != observed.txid {
