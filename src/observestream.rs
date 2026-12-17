@@ -524,16 +524,17 @@ pub async fn refresh(
     let source = observed.source;
 
     let Some((finalized, total_value_sat, confirmations)) =
-        pipeline.process(
-            substrate,
-            observed,
-            flow,
-            authorization_states,
-            submission_index,
-        )?
+    pipeline.process(
+        client,
+        substrate,
+        observed,
+        flow,
+        authorization_states,
+        submission_index,
+    ).await?
     else {
-        return Ok(None);
-    };
+    return Ok(None);
+   };
 
     let receipt = finalized
         .receipt
@@ -631,48 +632,29 @@ pub async fn refresh(
     // A coinbase input has a null outpoint and no previous output value.
     let mut previous_transactions = HashMap::<Txid, Transaction>::new();
 
-    for (input_index, input) in tx.input.iter().enumerate() {
-        let outpoint = input.previous_output;
+    for input in &payload.inputs {
+    let persisted = &input.persisted;
 
-        if outpoint.is_null() {
-            continue;
-        }
-
-        let input_value = resolve_input_value(
-            client,
-            outpoint.txid,
-            outpoint.vout,
-            &mut previous_transactions,
-        )
-        .await?;
-
-        let previous_txid = outpoint.txid.to_string();
-
-        let witness = input
-            .witness
-            .iter()
-            .map(|item| item.to_vec())
-            .collect::<Vec<_>>();
-
-        persist_input(
-            substrate,
-            activation,
-            &network,
-            submission,
-            input_index,
-            &previous_txid,
-            outpoint.vout,
-            input_value,
-            input.script_sig.as_bytes(),
-            &witness,
-            input.sequence.to_consensus_u32(),
-        )
-        .map_err(|error| {
-            fail(format!(
-                "input persistence failed: submission={submission} input={input_index} outpoint={outpoint}: {error}"
-            ))
-        })?;
-    }
+    persist_input(
+        substrate,
+        activation,
+        &network,
+        submission,
+        persisted.input_index,
+        &persisted.previous_output_txid,
+        persisted.previous_output_vout,
+        persisted.value,
+        &persisted.script_sig,
+        &persisted.witness,
+        persisted.sequence,
+    )
+    .map_err(|error| {
+        fail(format!(
+            "input persistence failed: submission={submission} input={}: {error}",
+            persisted.input_index,
+        ))
+    })?;
+}
 
     let generated = finalized.wire_packets(commitment);
     let mut packet_bytes = Vec::new();
