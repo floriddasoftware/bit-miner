@@ -1,4 +1,5 @@
 use bitcoin::blockdata::script::Builder;
+use reqwest::Client;
 
 use qp_hd::{
     protocol_id::LockedStructure,
@@ -21,7 +22,6 @@ use crate::{
     settlement::{ConfirmationReport, SettlementEngine, SettlementError},
     sharedtypes::{AuthorizationState, SettlementState},
 };
-
 pub struct BitcoinObservationPipeline {
     utxo: BitcoinUTXOCollector,
     pub miner: Miner,
@@ -98,275 +98,311 @@ impl BitcoinObservationPipeline {
         CapturedFlow::capture(flow)
     }
 
-    pub fn process(
-        &mut self,
-        substrate: &str,
-        observed: ObservedBitcoinTransaction,
-        flow: CapturedFlow,
-        authorization_states: &[AuthorizationState],
-        submission: usize,
-    ) -> Result<
-        Option<(
-            FinalizedSettlement,
-            u128,
-            ConfirmationReport,
-        )>,
-        SettlementError,
-    > {
-        if !self.chain.active {
-            return Ok(None);
-        }
+    
+pub async fn process(
+    &mut self,
+    client: &Client,
+    substrate: &str,
+    observed: ObservedBitcoinTransaction,
+    flow: CapturedFlow,
+    authorization_states: &[AuthorizationState],
+    submission: usize,
+) -> Result<
+    Option<(
+        FinalizedSettlement,
+        u128,
+        ConfirmationReport,
+    )>,
+    SettlementError,
+> {
+    if !self.chain.active {
+        return Ok(None);
+    }
 
-        self.miner.clip(substrate).ok_or_else(|| {
+    self.miner.clip(substrate).ok_or_else(|| {
+        SettlementError::Backend(format!(
+            "no active miner clip for substrate={substrate}"
+        ))
+    })?;
+
+    self.miner
+        .submit(substrate, self.activation)
+        .map_err(|error| {
             SettlementError::Backend(format!(
-                "no active miner clip for substrate={substrate}"
+                "miner submission failed: substrate={} activation={} network={}: {}",
+                substrate, self.activation, self.network, error,
             ))
         })?;
 
-        self.miner
-            .submit(substrate, self.activation)
+    let transaction = self.miner.transaction.take().ok_or_else(|| {
+        SettlementError::Backend(
+            "miner submission did not retain its transaction".into(),
+        )
+    })?;
+
+    let receive = transaction.receive(substrate, flow.into_flow());
+    let direction = Miner::direction(receive.heritage, Scale::Global);
+    let manifold = &direction.event.heritage.state;
+
+    let qtm = Qtm::commit(
+        manifold,
+        direction.event.net_work(),
+    );
+
+    let locked = LockedStructure {
+        dimension: direction.event.dimension(),
+        structural_value: direction.event.structural_value(),
+    };
+
+    let event = QP44Event {
+        heritage: direction.into_heritage(),
+        qtm,
+        depth: Depth::new("qp/payload"),
+    };
+
+    let event_receipt =
+        EventReceipt::new(event, SettlementState::Pending, locked)
             .map_err(|error| {
-                SettlementError::Backend(format!(
-                    "miner submission failed: substrate={} activation={} network={}: {}",
-                    substrate, self.activation, self.network, error,
-                ))
+                SettlementError::Backend(error.to_string())
             })?;
 
-        let transaction = self.miner.transaction.take().ok_or_else(|| {
-            SettlementError::Backend(
-                "miner submission did not retain its transaction".into(),
-            )
-        })?;
-
-        let receive = transaction.receive(substrate, flow.into_flow());
-        let direction = Miner::direction(receive.heritage, Scale::Global);
-        let manifold = &direction.event.heritage.state;
-
-        let qtm = Qtm::commit(
-            manifold,
-            direction.event.net_work(),
-        );
-
-        let locked = LockedStructure {
-            dimension: direction.event.dimension(),
-            structural_value: direction.event.structural_value(),
-        };
-
-        let event = QP44Event {
-            heritage: direction.into_heritage(),
-            qtm,
-            depth: Depth::new("qp/payload"),
-        };
-
-        let event_receipt =
-            EventReceipt::new(event, SettlementState::Pending, locked)
-                .map_err(|error| SettlementError::Backend(error.to_string()))?;
-
-        if submission == 0 {
-            let Some((
-                finalized,
-                _payload,
-                total_value_sat,
-                confirmations,
-            )) = self.advance_finalized(
-                substrate,
-                event_receipt,
-                observed,
-                submission,
-            )?
-            else {
-                return Ok(None);
-            };
-
-            return Ok(Some((
-                finalized,
-                total_value_sat,
-                confirmations,
-            )));
-        }
-
-        let (bitcoin_transaction, total_value_sat, payload) =
-            self.utxo.collect(&observed, authorization_states)?;
-
-        let Some((finalized, total_value_sat, confirmations)) =
-            self.advance_materialize(
-                substrate,
-                bitcoin_transaction,
-                total_value_sat,
-                payload,
-                event_receipt,
-                observed,
-                submission,
-            )?
+    if submission == 0 {
+        let Some((
+            finalized,
+            _payload,
+            total_value_sat,
+            confirmations,
+        )) = self.advance_finalized(
+            substrate,
+            event_receipt,
+            observed,
+            submission,
+        )?
         else {
             return Ok(None);
         };
 
-        Ok(Some((
+        return Ok(Some((
             finalized,
             total_value_sat,
             confirmations,
-        )))
+        )));
     }
+
+    let (_, _, payload) = self.utxo
+        .collect(
+            client,
+            &observed,
+            authorization_states,
+            manifold,
+        )
+        .await?;
+
+    self.advance_materialize(
+        substrate,
+        payload,
+        event_receipt,
+        observed,
+        submission,
+    )
+}
 
     #[inline(always)]
-    pub fn bitcoin_transaction(
-        &self,
-        observed: &ObservedBitcoinTransaction,
-        authorization_states: &[AuthorizationState],
-    ) -> Result<
-        (bitcoin::Transaction, u128, BitcoinPayload),
-        SettlementError,
-    > {
-        self.utxo.collect(observed, authorization_states)
-    }
+pub async fn bitcoin_transaction(
+    &self,
+    client: &Client,
+    observed: &ObservedBitcoinTransaction,
+    authorization_states: &[AuthorizationState],
+    manifold: &quantom_value::QuantPerm,
+) -> Result<
+    (bitcoin::Transaction, u128, BitcoinPayload),
+    SettlementError,
+> {
+    self.utxo
+        .collect(
+            client,
+            observed,
+            authorization_states,
+            manifold,
+        )
+        .await
+}
 
     pub fn advance_materialize(
-        &mut self,
-        substrate: &str,
-        bitcoin_transaction: bitcoin::Transaction,
-        total_value_sat: u128,
-        payload: BitcoinPayload,
-        event_receipt: EventReceipt,
-        observed: ObservedBitcoinTransaction,
-        submission: usize,
-    ) -> Result<
-        Option<(
-            FinalizedSettlement,
-            u128,
-            ConfirmationReport,
-        )>,
-        SettlementError,
-    > {
-        if !self.chain.active {
-            return Ok(None);
-        }
-
-        if observed.transaction.compute_txid() != observed.txid {
-            return Err(SettlementError::Backend(
-                "observed transaction txid does not match its transaction".into(),
-            ));
-        }
-
-        if bitcoin_transaction != observed.transaction {
-            return Err(SettlementError::Backend(
-                "collected Bitcoin transaction differs from the observed transaction".into(),
-            ));
-        }
-
-        if bitcoin_transaction.input.is_empty() {
-            return Err(SettlementError::Unsupported(
-                "cannot materialize settlement without Bitcoin inputs",
-            ));
-        }
-
-        if bitcoin_transaction.output.is_empty() {
-            return Err(SettlementError::Unsupported(
-                "cannot materialize settlement without Bitcoin outputs",
-            ));
-        }
-
-        if payload.input_count() != bitcoin_transaction.input.len() {
-            return Err(SettlementError::Backend(format!(
-                "Bitcoin payload input count mismatch: transaction={} payload={}",
-                bitcoin_transaction.input.len(),
-                payload.input_count(),
-            )));
-        }
-
-        if payload.output_count() != bitcoin_transaction.output.len() {
-            return Err(SettlementError::Backend(format!(
-                "Bitcoin payload output count mismatch: transaction={} payload={}",
-                bitcoin_transaction.output.len(),
-                payload.output_count(),
-            )));
-        }
-
-        let txid = bitcoin_transaction.compute_txid();
-        let wtxid = bitcoin_transaction.compute_wtxid();
-
-        let EventReceipt { event, locked, .. } = event_receipt;
-
-        let script_sig = bitcoin_transaction
-            .input
-            .first()
-            .map(|input| input.script_sig.clone())
-            .ok_or_else(|| {
-                SettlementError::Backend(
-                    "materialized settlement has no transaction inputs".into(),
-                )
-            })?;
-
-        let settlement_receipt = SettlementReceipt::new(
-            SettlementEngine::balance(event),
-            SettlementState::Pending,
-            locked,
-            script_sig,
-        );
-
-        let finalized = FinalizedSettlement::new(
-            Some(settlement_receipt),
-            bitcoin_transaction,
-            Some(observed.source),
-            Some(payload),
-            Some(submission),
-        );
-
-        let relay_txid = self
-            .electrum
-            .submit(finalized.transaction.clone())
-            .map_err(|error| {
-                SettlementError::Backend(format!(
-                    "transaction could not be queued for Electrum relay: {}",
-                    error,
-                ))
-            })?;
-
-        if relay_txid != finalized.txid() {
-            return Err(SettlementError::Backend(format!(
-                "Electrum queue txid mismatch: queued={} finalized={}",
-                relay_txid,
-                finalized.txid(),
-            )));
-        }
-
-        let receipt = finalized.receipt.as_ref().ok_or_else(|| {
-            SettlementError::Backend(
-                "finalized settlement has no event receipt".into(),
-            )
-        })?;
-
-        qp_hd::commands::persist_network_event(
-            substrate,
-            self.activation,
-            &self.network,
-            &receipt.event,
-        )?;
-
-        let confirmations = ConfirmationReport::pending(txid);
-
-        println!(
-            "bitcoin_pipeline=queued substrate={} activation={} network={} submission={} inputs={} outputs={} payload_inputs={} payload_outputs={} total_value_sat={} txid={} wtxid={} relay=queued confirmations={}",
-            substrate,
-            self.activation,
-            self.network,
-            submission,
-            finalized.transaction.input.len(),
-            finalized.transaction.output.len(),
-            finalized.payload.as_ref().map_or(0, |payload| payload.input_count()),
-            finalized.payload.as_ref().map_or(0, |payload| payload.output_count()),
-            total_value_sat,
-            txid,
-            wtxid,
-            confirmations.confirmations,
-        );
-
-        Ok(Some((
-            finalized,
-            total_value_sat,
-            confirmations,
-        )))
+    &mut self,
+    substrate: &str,
+    payload: BitcoinPayload,
+    event_receipt: EventReceipt,
+    observed: ObservedBitcoinTransaction,
+    submission: usize,
+) -> Result<
+    Option<(
+        FinalizedSettlement,
+        u128,
+        ConfirmationReport,
+    )>,
+    SettlementError,
+> {
+    if !self.chain.active {
+        return Ok(None);
     }
+
+    if observed.transaction.compute_txid() != observed.txid {
+        return Err(SettlementError::Backend(
+            "observed transaction txid does not match its transaction".into(),
+        ));
+    }
+
+    if payload.inputs.is_empty() {
+        return Err(SettlementError::Unsupported(
+            "cannot materialize settlement without Bitcoin inputs",
+        ));
+    }
+
+    let input_value_sat = payload.inputs.iter().try_fold(
+        0u64,
+        |total, input| total.checked_add(input.persisted.value),
+    ).ok_or_else(|| {
+        SettlementError::Backend(
+            "aggregate resolved Bitcoin input value overflowed u64".into(),
+        )
+    })?;
+
+    if input_value_sat == 0 {
+        return Err(SettlementError::Unsupported(
+            "resolved Bitcoin input value must be greater than zero",
+        ));
+    }
+
+    let fee_sat = BitcoinPayload::replay_sat(input_value_sat);
+    let output_value_sat = input_value_sat.checked_sub(fee_sat).ok_or_else(|| {
+        SettlementError::Backend(
+            "materialized Bitcoin output value underflowed".into(),
+        )
+    })?;
+
+    if output_value_sat == 0 {
+        return Err(SettlementError::Unsupported(
+            "materialized Bitcoin output value must be greater than zero",
+        ));
+    }
+
+    let destination_script = event_receipt.script_pubkey.clone();
+
+    if destination_script.is_empty() {
+        return Err(SettlementError::Backend(
+            "QTM event destination scriptPubKey is empty".into(),
+        ));
+    }
+
+    let output = BitcoinOutput {
+        vout: 0,
+        value: output_value_sat,
+        script_pubkey: destination_script,
+    };
+
+    let source = observed.source.clone();
+
+    let (
+        materialized,
+        materialized_payload,
+        materialized_receipt,
+    ) = ObservedBitcoinTransaction::new_transact(
+        event_receipt,
+        payload.inputs,
+        vec![output],
+        source.clone(),
+        submission,
+    )
+    .map_err(|error| {
+        SettlementError::Backend(format!(
+            "Bitcoin transaction materialization failed: {error}"
+        ))
+    })?;
+
+    let transaction = materialized.transaction;
+
+    if transaction.input.is_empty() || transaction.output.len() != 1 {
+        return Err(SettlementError::Backend(
+            "materialized transaction has an invalid input/output structure".into(),
+        ));
+    }
+
+    if transaction.output[0].value.to_sat() != output_value_sat
+        || transaction.output[0].script_pubkey
+            != materialized_receipt.script_pubkey
+    {
+        return Err(SettlementError::Backend(
+            "materialized transaction output does not match event receipt".into(),
+        ));
+    }
+
+    if materialized_payload.input_count() != transaction.input.len()
+        || materialized_payload.output_count() != transaction.output.len()
+    {
+        return Err(SettlementError::Backend(
+            "materialized Bitcoin payload does not match transaction".into(),
+        ));
+    }
+
+    let txid = transaction.compute_txid();
+
+    let EventReceipt {
+        event,
+        locked,
+        ..
+    } = materialized_receipt;
+
+    let script_sig = transaction.input[0].script_sig.clone();
+
+    let settlement_receipt = SettlementReceipt::new(
+        SettlementEngine::balance(event),
+        SettlementState::Pending,
+        locked,
+        script_sig,
+    );
+
+    let finalized = FinalizedSettlement::new(
+        Some(settlement_receipt),
+        transaction,
+        Some(source),
+        Some(materialized_payload),
+        Some(submission),
+    );
+
+    let receipt = finalized.receipt.as_ref().ok_or_else(|| {
+        SettlementError::Backend(
+            "finalized settlement has no event receipt".into(),
+        )
+    })?;
+
+    qp_hd::commands::persist_network_event(
+        substrate,
+        self.activation,
+        &self.network,
+        &receipt.event,
+    )?;
+
+    // The transaction is unsigned; do not relay it.
+    let confirmations = ConfirmationReport::pending(txid);
+
+    println!(
+        "bitcoin_pipeline=materialized substrate={} activation={} submission={} inputs={} value_sat={} output_sat={} txid={}",
+        substrate,
+        self.activation,
+        submission,
+        finalized.transaction.input.len(),
+        input_value_sat,
+        output_value_sat,
+        txid,
+    );
+
+    Ok(Some((
+        finalized,
+        u128::from(input_value_sat),
+        confirmations,
+    )))
+}
 
     #[inline]
     pub fn advance_finalized(
