@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use bitcoin::{ScriptBuf, Transaction, Txid};
+use bitcoin::{Transaction, Txid};
 
 use qp_hd::commands::PersistedInput;
 use quantom_value::QuantPerm;
@@ -53,18 +53,6 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        let total_output_value = transaction
-            .output
-            .iter()
-            .try_fold(0u128, |total, output| {
-                total.checked_add(u128::from(output.value.to_sat()))
-            })
-            .ok_or_else(|| {
-                SettlementError::Backend(
-                    "aggregate Bitcoin output value overflowed u128".into(),
-                )
-            })?;
-
         let mut previous_transactions =
             HashMap::<Txid, Transaction>::new();
 
@@ -104,6 +92,17 @@ impl BitcoinUTXOCollector {
             ));
         }
 
+        let total_input_value = inputs.iter().try_fold(
+            0u128,
+            |total, input| {
+                total.checked_add(u128::from(input.persisted.value))
+            },
+        ).ok_or_else(|| {
+            SettlementError::Backend(
+                "aggregate Bitcoin input value overflowed u128".into(),
+            )
+        })?;
+
         let outputs = transaction
             .output
             .iter()
@@ -127,7 +126,7 @@ impl BitcoinUTXOCollector {
 
         Ok((
             transaction.clone(),
-            total_output_value,
+            total_input_value,
             payload,
         ))
     }
