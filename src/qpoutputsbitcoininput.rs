@@ -1,40 +1,97 @@
 use bitcoin::{
-    hashes::Hash,
-    Transaction,
+    OutPoint,
+    ScriptBuf,
+    Sequence,
     TxIn,
+    Txid,
+    Witness,
 };
 
+use qp_hd::commands::PersistedInput;
 use quantom_value::{QuantPerm, Retain};
 use qtm_graph::graph::frame::{Depth, Direction};
+use std::str::FromStr;
 
 use crate::bitcoinpayload::PayloadComponent;
 
 #[derive(Clone, Debug)]
 pub struct BitcoinInput {
-    pub txin: TxIn,
+    pub persisted: PersistedInput,
+    pub previous_output_script_pubkey: ScriptBuf,
 }
 
 impl BitcoinInput {
     #[inline(always)]
-    pub fn new(txin: TxIn) -> Self {
-        Self { txin }
+    pub fn new(
+        persisted: PersistedInput,
+        previous_output_script_pubkey: ScriptBuf,
+    ) -> Self {
+        Self {
+            persisted,
+            previous_output_script_pubkey,
+        }
     }
 
     #[inline(always)]
-    pub fn from_transaction(
-        transaction: &Transaction,
-        input_index: usize,
-    ) -> Option<Self> {
-        transaction
-            .input
-            .get(input_index)
-            .cloned()
-            .map(Self::new)
+    pub fn outpoint(&self) -> Result<OutPoint, String> {
+        let txid = Txid::from_str(
+            &self.persisted.previous_output_txid,
+        )
+        .map_err(|error| error.to_string())?;
+
+        Ok(OutPoint {
+            txid,
+            vout: self.persisted.previous_output_vout,
+        })
+    }
+
+    /// Materialize this persisted record as an unsigned transaction input.
+    #[inline(always)]
+    pub fn to_txin(&self) -> Result<TxIn, String> {
+        Ok(TxIn {
+            previous_output: self.outpoint()?,
+            script_sig: ScriptBuf::from_bytes(
+                self.persisted.script_sig.clone(),
+            ),
+            sequence: Sequence(self.persisted.sequence),
+            witness: Witness::from_slice(
+                &self.persisted.witness,
+            ),
+        })
     }
 
     #[inline(always)]
-    pub fn outpoint(&self) -> &bitcoin::OutPoint {
-        &self.txin.previous_output
+    fn txid_mass(&self) -> u128 {
+        hex::decode(&self.persisted.previous_output_txid)
+            .unwrap_or_default()
+            .iter()
+            .fold(0u128, |mass, byte| {
+                mass.saturating_add(u128::from(*byte))
+            })
+    }
+
+    #[inline(always)]
+    fn script_mass(&self) -> u128 {
+        self.persisted
+            .script_sig
+            .iter()
+            .chain(
+                self.previous_output_script_pubkey.as_bytes(),
+            )
+            .fold(0u128, |mass, byte| {
+                mass.saturating_add(u128::from(*byte))
+            })
+    }
+
+    #[inline(always)]
+    fn witness_mass(&self) -> u128 {
+        self.persisted
+            .witness
+            .iter()
+            .flatten()
+            .fold(0u128, |mass, byte| {
+                mass.saturating_add(u128::from(*byte))
+            })
     }
 
     #[inline(always)]
@@ -45,69 +102,60 @@ impl BitcoinInput {
     ) -> Retain {
         let mut depth = Depth::new("qp/payload");
 
-        let txid_mass = self
-            .txin
-            .previous_output
-            .txid
-            .as_raw_hash()
-            .as_byte_array()
-            .iter()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
-        let script_mass = self
-            .txin
-            .script_sig
-            .as_bytes()
-            .iter()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
-        let witness_mass = self
-            .txin
-            .witness
-            .iter()
-            .flatten()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
         depth.insert(
             "txid",
             position,
-            manifold.retain(txid_mass, manifold.dimension()),
+            manifold.retain(
+                self.txid_mass(),
+                manifold.dimension(),
+            ),
         );
 
         depth.insert(
             "vout",
             position.saturating_add(1),
             manifold.retain(
-                u128::from(self.txin.previous_output.vout),
+                u128::from(
+                    self.persisted.previous_output_vout,
+                ),
+                manifold.dimension(),
+            ),
+        );
+
+        depth.insert(
+            "value",
+            position.saturating_add(2),
+            manifold.retain(
+                u128::from(self.persisted.value),
                 manifold.dimension(),
             ),
         );
 
         depth.insert(
             "script_sig",
-            position.saturating_add(2),
-            manifold.retain(script_mass, manifold.dimension()),
+            position.saturating_add(3),
+            manifold.retain(
+                self.script_mass(),
+                manifold.dimension(),
+            ),
         );
 
         depth.insert(
             "sequence",
-            position.saturating_add(3),
+            position.saturating_add(4),
             manifold.retain(
-                u128::from(self.txin.sequence.0),
+                u128::from(self.persisted.sequence),
                 manifold.dimension(),
             ),
         );
 
         depth.insert(
             "witness",
-            position.saturating_add(4),
-            manifold.retain(witness_mass, manifold.dimension()),
+            position.saturating_add(5),
+            manifold.retain(
+                self.witness_mass(),
+                manifold.dimension(),
+            ),
         );
 
         Direction::realize_depth(manifold, &depth)
@@ -115,40 +163,18 @@ impl BitcoinInput {
 
     #[inline(always)]
     fn payload_mass(&self) -> u128 {
-        let txid_mass = self
-            .txin
-            .previous_output
-            .txid
-            .as_raw_hash()
-            .as_byte_array()
-            .iter()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
-        let script_mass = self
-            .txin
-            .script_sig
-            .as_bytes()
-            .iter()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
-        let witness_mass = self
-            .txin
-            .witness
-            .iter()
-            .flatten()
-            .fold(0u128, |mass, byte| {
-                mass.saturating_add(u128::from(*byte))
-            });
-
-        txid_mass
-            .saturating_add(u128::from(self.txin.previous_output.vout))
-            .saturating_add(u128::from(self.txin.sequence.0))
-            .saturating_add(script_mass)
-            .saturating_add(witness_mass)
+        self.txid_mass()
+            .saturating_add(u128::from(
+                self.persisted.previous_output_vout,
+            ))
+            .saturating_add(u128::from(
+                self.persisted.value,
+            ))
+            .saturating_add(
+                u128::from(self.persisted.sequence),
+            )
+            .saturating_add(self.script_mass())
+            .saturating_add(self.witness_mass())
     }
 }
 
