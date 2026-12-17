@@ -129,7 +129,7 @@ impl BitcoinOutput {
     ) -> BitcoinOutputResult<Retain> {
         let address = Address::from_str(address)?.assume_checked();
 
-        if !address.is_p2wpkh() {
+        if !address.script_pubkey().is_p2wpkh() {
             return Err(
                 "address must be a native P2WPKH address".into(),
             );
