@@ -131,13 +131,16 @@ impl BitcoinMempool {
         manifold: &QuantPerm,
         delta: u128,
     ) -> Result<Txid, MempoolInsertError> {
-        // Bind the payload to the exact transaction across all input/output types.
         if payload.inputs.len() != transaction.input.len()
-            || !payload
+            || payload
                 .inputs
                 .iter()
-                .map(|input| &input.txin)
-                .eq(transaction.input.iter())
+                .zip(&transaction.input)
+                .any(|(input, txin)| {
+                    input
+                        .to_txin()
+                        .map_or(true, |expected| expected != *txin)
+                })
         {
             return Err(MempoolInsertError::InputPayloadMismatch);
         }
@@ -146,7 +149,7 @@ impl BitcoinMempool {
             || payload
                 .outputs
                 .iter()
-                .zip(transaction.output.iter())
+                .zip(&transaction.output)
                 .enumerate()
                 .any(|(index, (payload_output, tx_output))| {
                     payload_output.vout != index as u32
@@ -166,12 +169,14 @@ impl BitcoinMempool {
         }
 
         // Reject double-spends already represented in this mempool.
-        for input in &transaction.input {
-            if let Some(existing_txid) =
-                self.spent_outpoints.get(&input.previous_output)
-            {
+        for input in &payload.inputs {
+            let outpoint = input
+                .outpoint()
+                .map_err(|_| MempoolInsertError::InputPayloadMismatch)?;
+
+            if let Some(existing_txid) = self.spent_outpoints.get(&outpoint) {
                 return Err(MempoolInsertError::ConflictingInput {
-                    outpoint: input.previous_output,
+                    outpoint,
                     existing_txid: *existing_txid,
                 });
             }
@@ -179,9 +184,10 @@ impl BitcoinMempool {
 
         let fee_mass = payload.fee_mass(manifold, delta);
 
-        for input in &transaction.input {
-            self.spent_outpoints
-                .insert(input.previous_output, txid);
+        for input in &payload.inputs {
+            if let Ok(outpoint) = input.outpoint() {
+                self.spent_outpoints.insert(outpoint, txid);
+            }
         }
 
         self.transactions.insert(
@@ -205,10 +211,10 @@ impl BitcoinMempool {
         let entry = self.transactions.remove(txid)?;
 
         for input in &entry.payload.inputs {
-            let outpoint = input.outpoint();
-
-            if self.spent_outpoints.get(outpoint) == Some(txid) {
-                self.spent_outpoints.remove(outpoint);
+            if let Ok(outpoint) = input.outpoint() {
+                if self.spent_outpoints.get(&outpoint) == Some(txid) {
+                    self.spent_outpoints.remove(&outpoint);
+                }
             }
         }
 
@@ -223,7 +229,10 @@ impl BitcoinMempool {
     #[inline(always)]
     pub fn conflicts_with(&self, payload: &BitcoinPayload) -> bool {
         payload.inputs.iter().any(|input| {
-            self.spent_outpoints.contains_key(input.outpoint())
+            match input.outpoint() {
+                Ok(outpoint) => self.spent_outpoints.contains_key(&outpoint),
+                Err(_) => true,
+            }
         })
     }
 
