@@ -1,12 +1,15 @@
-
-use std::error::Error;
+use std::{
+    error::Error,
+    str::FromStr,
+};
 
 use bitcoin::{
-    hashes::Hash,
-    secp256k1::PublicKey as SecpPublicKey,
+    Address,
+    NetworkUnchecked,
     PublicKey,
     ScriptBuf,
     WPubkeyHash,
+    secp256k1::PublicKey as SecpPublicKey,
 };
 use quantom_value::{QuantPerm, Retain};
 use qtm_graph::graph::frame::{Depth, Direction};
@@ -30,7 +33,7 @@ pub struct BitcoinOutput {
 #[inline(always)]
 fn bytes_mass(bytes: &[u8]) -> u128 {
     bytes.iter().fold(0u128, |mass, byte| {
-        mass.saturating_add(*byte as u128)
+        mass.saturating_add(u128::from(*byte))
     })
 }
 
@@ -58,6 +61,18 @@ impl BitcoinOutput {
     }
 
     #[inline(always)]
+    fn retain_assignment(
+        &self,
+        manifold: &QuantPerm,
+    ) -> Retain {
+        self.deep(
+            manifold,
+            "qp/payload",
+            self.vout as usize,
+        )
+    }
+
+    #[inline(always)]
     pub fn assign(
         &mut self,
         manifold: &QuantPerm,
@@ -65,17 +80,7 @@ impl BitcoinOutput {
     ) -> BitcoinOutputResult<Retain> {
         self.script_pubkey = p2wpkh_script(private_key)?;
 
-        println!(
-            "trace=assigned vout={} script={}",
-            self.vout,
-            hex::encode(self.script_pubkey.as_bytes()),
-        );
-
-        Ok(self.deep(
-            manifold,
-            "qp/payload",
-            self.vout as usize,
-        ))
+        Ok(self.retain_assignment(manifold))
     }
 
     #[inline(always)]
@@ -83,7 +88,13 @@ impl BitcoinOutput {
         &mut self,
         manifold: &QuantPerm,
         public_key: PublicKey,
-    ) -> Retain {
+    ) -> BitcoinOutputResult<Retain> {
+        if !public_key.compressed {
+            return Err(
+                "P2WPKH requires a compressed public key".into(),
+            );
+        }
+
         let hash160 = WPubkeyHash::hash(
             &public_key.to_bytes(),
         );
@@ -91,17 +102,7 @@ impl BitcoinOutput {
         self.script_pubkey =
             ScriptBuf::new_p2wpkh(&hash160);
 
-        println!(
-            "trace=assigned_public_key vout={} script={}",
-            self.vout,
-            hex::encode(self.script_pubkey.as_bytes()),
-        );
-
-        self.deep(
-            manifold,
-            "qp/payload",
-            self.vout as usize,
-        )
+        Ok(self.retain_assignment(manifold))
     }
 
     #[inline(always)]
@@ -113,10 +114,31 @@ impl BitcoinOutput {
         let secp_public_key =
             SecpPublicKey::from_slice(public_key)?;
 
-        Ok(self.assign_public_key(
+        self.assign_public_key(
             manifold,
             PublicKey::new(secp_public_key),
-        ))
+        )
+    }
+
+    #[inline(always)]
+    pub fn assign_address(
+        &mut self,
+        manifold: &QuantPerm,
+        address: &str,
+    ) -> BitcoinOutputResult<Retain> {
+        let address =
+            Address::<NetworkUnchecked>::from_str(address)?
+                .assume_checked();
+
+        if !address.is_p2wpkh() {
+            return Err(
+                "address must be a native P2WPKH address".into(),
+            );
+        }
+
+        self.script_pubkey = address.script_pubkey();
+
+        Ok(self.retain_assignment(manifold))
     }
 }
 
