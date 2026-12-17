@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use bitcoin::{Transaction, Txid};
+use bitcoin::{ScriptBuf, Transaction, Txid};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -337,16 +337,17 @@ async fn fetch_decode(
     Ok(bitcoin::consensus::deserialize(&raw)?)
 }
 
-/// Resolve an input value from its referenced previous transaction output.
+
+/// Resolve an input's previous-output value and scriptPubKey.
 ///
 /// Previous transactions are cached by txid so multiple inputs spending
 /// outputs from the same transaction require only one source lookup.
-async fn resolve_input_value(
+pub(crate) async fn resolve_input_value(
     client: &reqwest::Client,
     txid: Txid,
     vout: u32,
     cache: &mut HashMap<Txid, Transaction>,
-) -> Result<u64, SettlementError> {
+) -> Result<(u64, ScriptBuf), SettlementError> {
     if !cache.contains_key(&txid) {
         let previous = fetch_decode(
             client,
@@ -383,8 +384,13 @@ async fn resolve_input_value(
             ))
         })?;
 
-    Ok(output.value.to_sat())
+    Ok((
+        output.value.to_sat(),
+        output.script_pubkey.clone(),
+    ))
 }
+
+
 
 #[inline(always)]
 fn fail(message: impl Into<String>) -> SettlementError {
