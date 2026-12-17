@@ -4,13 +4,14 @@ use std::{
 };
 
 use bitcoin::{
+    hashes::Hash,
     Address,
-    NetworkUnchecked,
     PublicKey,
     ScriptBuf,
     WPubkeyHash,
     secp256k1::PublicKey as SecpPublicKey,
 };
+
 use quantom_value::{QuantPerm, Retain};
 use qtm_graph::graph::frame::{Depth, Direction};
 
@@ -126,9 +127,7 @@ impl BitcoinOutput {
         manifold: &QuantPerm,
         address: &str,
     ) -> BitcoinOutputResult<Retain> {
-        let address =
-            Address::<NetworkUnchecked>::from_str(address)?
-                .assume_checked();
+        let address = Address::from_str(address)?.assume_checked();
 
         if !address.is_p2wpkh() {
             return Err(
