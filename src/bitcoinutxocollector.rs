@@ -22,7 +22,6 @@ pub fn collect(
     observed: &ObservedBitcoinTransaction,
     authorization_states: &[AuthorizationState],
     manifold: &QuantPerm,
-    output_assignment_address: &str,
 ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
