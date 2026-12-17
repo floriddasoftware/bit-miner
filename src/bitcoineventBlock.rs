@@ -780,14 +780,14 @@ let time = u32::try_from(time).map_err(|_| {
                     output.script_pubkey.as_bytes() == target_script
                 });
 
-            let spends_script = mempool_entry
+    let spends_script = mempool_entry
                 .payload
                 .inputs
                 .iter()
                 .any(|input| {
-                    target_outpoints.contains(input.outpoint())
-                });
-
+    input.outpoint().is_ok_and(|outpoint| {
+        target_outpoints.contains(&outpoint)})
+    });
             if !receives_script && !spends_script {
                 continue;
             }
