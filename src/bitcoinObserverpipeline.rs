@@ -189,7 +189,7 @@ pub async fn process(
         )));
     }
 
-    let (_, _, payload) = self.utxo
+    let (_, total_input_value_sat, payload) = self.utxo
         .collect(
             client,
             &observed,
@@ -201,6 +201,7 @@ pub async fn process(
     self.advance_materialize(
         substrate,
         payload,
+        total_input_value_sat,
         event_receipt,
         observed,
         submission,
@@ -228,10 +229,11 @@ pub async fn bitcoin_transaction(
         .await
 }
 
-    pub fn advance_materialize(
+pub fn advance_materialize(
     &mut self,
     substrate: &str,
     payload: BitcoinPayload,
+    total_input_value_sat: u128,
     event_receipt: EventReceipt,
     observed: ObservedBitcoinTransaction,
     submission: usize,
@@ -259,27 +261,45 @@ pub async fn bitcoin_transaction(
         ));
     }
 
-    let input_value_sat = payload.inputs.iter().try_fold(
-        0u64,
-        |total, input| total.checked_add(input.persisted.value),
-    ).ok_or_else(|| {
-        SettlementError::Backend(
-            "aggregate resolved Bitcoin input value overflowed u64".into(),
-        )
-    })?;
-
-    if input_value_sat == 0 {
+    if total_input_value_sat == 0 {
         return Err(SettlementError::Unsupported(
             "resolved Bitcoin input value must be greater than zero",
         ));
     }
 
-    let fee_sat = BitcoinPayload::replay_sat(input_value_sat);
-    let output_value_sat = input_value_sat.checked_sub(fee_sat).ok_or_else(|| {
+    let payload_input_value = payload.inputs.iter().try_fold(
+        0u128,
+        |total, input| {
+            total.checked_add(u128::from(input.persisted.value))
+        },
+    ).ok_or_else(|| {
         SettlementError::Backend(
-            "materialized Bitcoin output value underflowed".into(),
+            "aggregate Bitcoin input value overflowed u128".into(),
         )
     })?;
+
+    if payload_input_value != total_input_value_sat {
+        return Err(SettlementError::Backend(
+            "collector input total does not match Bitcoin payload".into(),
+        ));
+    }
+
+    let input_value_sat = u64::try_from(total_input_value_sat)
+        .map_err(|error| {
+            SettlementError::Backend(format!(
+                "resolved Bitcoin input value exceeds u64: {error}"
+            ))
+        })?;
+
+    let fee_sat = BitcoinPayload::replay_sat(input_value_sat);
+
+    let output_value_sat = input_value_sat
+        .checked_sub(fee_sat)
+        .ok_or_else(|| {
+            SettlementError::Backend(
+                "materialized Bitcoin output value underflowed".into(),
+            )
+        })?;
 
     if output_value_sat == 0 {
         return Err(SettlementError::Unsupported(
@@ -301,74 +321,14 @@ pub async fn bitcoin_transaction(
         script_pubkey: destination_script,
     };
 
-    let source = observed.source.clone();
-
-    let (
-        materialized,
-        materialized_payload,
-        materialized_receipt,
-    ) = ObservedBitcoinTransaction::new_transact(
-        event_receipt,
-        payload.inputs,
-        vec![output],
-        source.clone(),
-        submission,
-    )
-    .map_err(|error| {
-        SettlementError::Backend(format!(
-            "Bitcoin transaction materialization failed: {error}"
-        ))
-    })?;
-
-    let transaction = materialized.transaction;
-
-    if transaction.input.is_empty() || transaction.output.len() != 1 {
-        return Err(SettlementError::Backend(
-            "materialized transaction has an invalid input/output structure".into(),
-        ));
-    }
-
-    if transaction.output[0].value.to_sat() != output_value_sat
-        || transaction.output[0].script_pubkey
-            != materialized_receipt.script_pubkey
-    {
-        return Err(SettlementError::Backend(
-            "materialized transaction output does not match event receipt".into(),
-        ));
-    }
-
-    if materialized_payload.input_count() != transaction.input.len()
-        || materialized_payload.output_count() != transaction.output.len()
-    {
-        return Err(SettlementError::Backend(
-            "materialized Bitcoin payload does not match transaction".into(),
-        ));
-    }
-
-    let txid = transaction.compute_txid();
-
-    let EventReceipt {
-        event,
-        locked,
-        ..
-    } = materialized_receipt;
-
-    let script_sig = transaction.input[0].script_sig.clone();
-
-    let settlement_receipt = SettlementReceipt::new(
-        SettlementEngine::balance(event),
-        SettlementState::Pending,
-        locked,
-        script_sig,
-    );
-
-    let finalized = FinalizedSettlement::new(
-        Some(settlement_receipt),
-        transaction,
-        Some(source),
-        Some(materialized_payload),
-        Some(submission),
-    );
+    let (finalized, _, confirmations) =
+        SettlementEngine::new(substrate).process(
+            event_receipt,
+            payload.inputs,
+            vec![output],
+            observed,
+            submission,
+        )?;
 
     let receipt = finalized.receipt.as_ref().ok_or_else(|| {
         SettlementError::Backend(
@@ -383,23 +343,18 @@ pub async fn bitcoin_transaction(
         &receipt.event,
     )?;
 
-    // The transaction is unsigned; do not relay it.
-    let confirmations = ConfirmationReport::pending(txid);
-
     println!(
-        "bitcoin_pipeline=materialized substrate={} activation={} submission={} inputs={} value_sat={} output_sat={} txid={}",
-        substrate,
-        self.activation,
+        "bitcoin_pipeline=materialized submission={} inputs={} input_sat={} output_sat={} txid={}",
         submission,
         finalized.transaction.input.len(),
-        input_value_sat,
+        total_input_value_sat,
         output_value_sat,
-        txid,
+        finalized.txid(),
     );
 
     Ok(Some((
         finalized,
-        u128::from(input_value_sat),
+        total_input_value_sat,
         confirmations,
     )))
 }
