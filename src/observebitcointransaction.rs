@@ -156,7 +156,9 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("Payload replay mass exceeds supported range: {error}"),
+                format!(
+                    "Payload replay mass exceeds supported range: {error}"
+                ),
             )
         })?;
 
@@ -169,7 +171,9 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("Retained fee quantity exceeds supported range: {error}"),
+                format!(
+                    "Retained fee quantity exceeds supported range: {error}"
+                ),
             )
         })?;
 
@@ -209,11 +213,9 @@ impl ObservedBitcoinTransaction {
         )
     }
 
-    /// Materialize the collector payload without resolving or signing
-    /// transaction inputs.
+    /// Materialize the collector payload using persisted transaction inputs.
     ///
-    /// Inputs are preserved as supplied TxIn values.
-    /// Outputs retain their collector-assigned values and scripts.
+    /// No prevout lookup, value inference, or signing occurs here.
     #[inline]
     pub fn new_transact(
         event_receipt: EventReceipt,
@@ -308,17 +310,27 @@ impl ObservedBitcoinTransaction {
         .map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("Payload replay mass exceeds supported range: {error}"),
+                format!(
+                    "Payload replay mass exceeds supported range: {error}"
+                ),
             )
         })?;
 
-        // Preserve the complete collector input.
-        // No prevout lookup, value inference, or signing occurs here.
+        // Convert each PersistedInput into its unsigned transaction input.
         let transaction_inputs = payload
             .inputs
             .iter()
-            .map(|input| input.txin.clone())
-            .collect::<Vec<TxIn>>();
+            .map(|input| {
+                input.to_txin().map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Unable to materialize persisted input: {error}"
+                        ),
+                    )
+                })
+            })
+            .collect::<Result<Vec<TxIn>, std::io::Error>>()?;
 
         let transaction_outputs = payload
             .outputs
@@ -338,18 +350,7 @@ impl ObservedBitcoinTransaction {
 
         let txid = transaction.compute_txid();
 
-        eprintln!(
-            "[bitcoin-materialized] txid={} inputs={} outputs={} replay_mass={} destination_script={}",
-            txid,
-            transaction.input.len(),
-            transaction.output.len(),
-            replay_mass,
-            hex::encode(
-                transaction.output[0].script_pubkey.as_bytes()
-            ),
-        );
-
-        // Verify that the collector's output was preserved.
+        // Verify that the collector-assigned output was preserved.
         let assigned_output = &payload.outputs[0];
         let materialized_output = &transaction.output[0];
 
@@ -366,18 +367,31 @@ impl ObservedBitcoinTransaction {
             );
         }
 
-        // Verify that every collector input was preserved.
+        // Verify each transaction input against its persisted record.
         for (index, (transaction_input, payload_input)) in transaction
             .input
             .iter()
             .zip(payload.inputs.iter())
             .enumerate()
         {
-            if transaction_input != &payload_input.txin {
+            let persisted_input = payload_input
+                .to_txin()
+                .map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Unable to verify persisted input {index}: {error}"
+                        ),
+                    )
+                })?;
+
+            if transaction_input != &persisted_input {
                 return Err(
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("Materialized input mismatch at index {index}"),
+                        format!(
+                            "Materialized input mismatch at index {index}"
+                        ),
                     )
                     .into(),
                 );
@@ -407,16 +421,6 @@ impl ObservedBitcoinTransaction {
             template_index: Some(submission),
             transition_delta: Some(transition_delta),
         };
-
-        eprintln!(
-            "[bitcoin-materialized-complete] txid={} coinbase={} inputs={} outputs={} replay_mass={} submission={}",
-            observed.txid,
-            observed.coinbase,
-            observed.transaction.input.len(),
-            observed.transaction.output.len(),
-            replay_mass,
-            submission,
-        );
 
         Ok((
             observed,
@@ -531,18 +535,6 @@ impl ObservedBitcoinTransaction {
                 },
             ],
         };
-
-        eprintln!(
-            "[bitcoin-coinbase] height={} halvings={} subsidy_sat={} fees_sat={} coinbase_sat={} miner_script={}",
-            block_height,
-            halvings,
-            subsidy_sat,
-            total_fees_sat,
-            coinbase_value_sat,
-            hex::encode(
-                transaction.output[0].script_pubkey.as_bytes()
-            ),
-        );
 
         Ok(Self::from_observedtransaction(
             transaction,
