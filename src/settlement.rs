@@ -113,8 +113,8 @@ pub struct SettlementEngine;
 impl SettlementEngine {
     /// Create a settlement receipt for the requested processing stage.
     ///
-    /// `Pending` is used by `process`: a signed transaction is not proof
-    /// that Bitcoin has accepted or confirmed it.
+    /// `Pending` means the transaction has been materialized but has
+    /// not necessarily been broadcast or confirmed on Bitcoin.
     #[inline(always)]
     fn settle(
         receipt: EventReceipt,
@@ -213,21 +213,22 @@ impl SettlementEngine {
         report
     }
 
-    /// Materialize and sign the consolidation transaction, then return
-    /// its initial confirmation state.
+    /// Materialize the consolidation transaction and return its initial
+    /// confirmation state.
     ///
-    /// The collector supplies both the selected inputs and the single
-    /// destination output whose scriptPubKey it has already assigned.
+    /// The caller supplies the resolved Bitcoin inputs and the single
+    /// destination output, including its assigned scriptPubKey.
     ///
     /// The output is forwarded unchanged to `new_transact()`. This
-    /// layer does not create, mutate, or reassign destination outputs.
+    /// method does not create, mutate, or reassign destination outputs.
     ///
-    /// The receipt is transferred into `new_transact()`, where Direction
-    /// is constructed from its Heritage. The same Heritage is returned
-    /// in the receipt after signing, without cloning.
+    /// The receipt is transferred into materialization, where Direction
+    /// is constructed from its Heritage. The receipt is returned with
+    /// its original Heritage ownership restored, without cloning.
     ///
-    /// The returned confirmation report is Pending. This method does not
-    /// claim that the transaction has been broadcast or mined.
+    /// The returned transaction is not necessarily signed or broadcast.
+    /// Its confirmation report is Pending until chain data establishes
+    /// otherwise.
     #[inline]
     pub fn process(
         &self,
@@ -253,19 +254,17 @@ impl SettlementEngine {
             )));
         }
 
-        // Preserve the source before materialization consumes the
-        // observed transaction wrapper.
         let source = observed.source.clone();
 
         // Materialization consumes the receipt, constructs Direction
-        // internally, signs the inputs, and returns the receipt with
-        // its original Heritage ownership restored.
+        // internally, and returns the receipt with its original
+        // Heritage ownership restored.
         //
-        // The already-assigned collector output is passed through.
+        // The assigned collector output is passed through unchanged.
         let (
             transaction,
             payload,
-            signing_receipt,
+            materialized_receipt,
         ) = Self::materialize(
             receipt,
             bitcoin_inputs,
@@ -286,10 +285,10 @@ impl SettlementEngine {
                 )
             })?;
 
-        // The returned receipt is now consumed by settlement.
+        // Consume the returned receipt to create the settlement record.
         // No Heritage clone or second Direction is required.
         let settlement_receipt = Self::settle(
-            signing_receipt,
+            materialized_receipt,
             script_sig,
             SettlementState::Pending,
         )?;
@@ -325,14 +324,14 @@ impl SettlementEngine {
         )
     }
 
-    /// Materialize using the receipt-owned Heritage.
+    /// Materialize the transaction using the receipt-owned Heritage.
     ///
     /// `new_transact()` constructs Direction internally and returns
-    /// the receipt after signing, so this layer never constructs or
-    /// separately owns a Direction.
+    /// the receipt after materialization. This method does not construct
+    /// or separately own a Direction.
     ///
     /// The collector-assigned output is consumed by the transaction
-    /// builder without being reassigned here.
+    /// builder without being reassigned.
     #[inline]
     fn materialize(
         receipt: EventReceipt,
