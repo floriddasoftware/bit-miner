@@ -165,16 +165,40 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     loop {
         for window in &mut windows {
-            let substrate = window.substrate.clone();
+            let window_substrate = window.substrate.clone();
             let flow = parse_flow(&flow_argument)?;
 
-            stream
+            let outcome = stream
                 .stream(
-                    &substrate,
+                    &window_substrate,
                     event_block.pipeline_mut(),
                     flow,
                 )
-                .await??;
+                .await?;
+
+            match outcome {
+                Ok(_) => {}
+
+                Err(error) => {
+                    let message = error.to_string();
+
+                    if message.starts_with("submission budget exhausted:") {
+                        println!(
+                            "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
+                            window_substrate,
+                            activation,
+                            network,
+                            message,
+                        );
+
+                        return Ok(());
+                    }
+
+                    eprintln!(
+                        "Bitcoin settlement failed: {message}"
+                    );
+                }
+            }
         }
     }
 }
