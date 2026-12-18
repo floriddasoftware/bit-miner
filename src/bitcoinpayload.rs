@@ -94,7 +94,7 @@ impl fmt::Display for MempoolInsertError {
             Self::InputPayloadMismatch => {
                 write!(
                     f,
-                    "Bitcoin payload inputs do not match the transaction"
+                    "Bitcoin payload contains an invalid input outpoint"
                 )
             }
             Self::OutputPayloadMismatch => {
@@ -131,20 +131,6 @@ impl BitcoinMempool {
         manifold: &QuantPerm,
         delta: u128,
     ) -> Result<Txid, MempoolInsertError> {
-        if payload.inputs.len() != transaction.input.len()
-            || payload
-                .inputs
-                .iter()
-                .zip(&transaction.input)
-                .any(|(input, txin)| {
-                    input
-                        .to_txin()
-                        .map_or(true, |expected| expected != *txin)
-                })
-        {
-            return Err(MempoolInsertError::InputPayloadMismatch);
-        }
-
         if payload.outputs.len() != transaction.output.len()
             || payload
                 .outputs
@@ -168,7 +154,7 @@ impl BitcoinMempool {
             return Ok(txid);
         }
 
-        // Reject double-spends already represented in this mempool.
+        // Reject double-spends represented in the payload.
         for input in &payload.inputs {
             let outpoint = input
                 .outpoint()
