@@ -90,13 +90,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let flow = parse_flow(&flow_argument)?;
 
-    let pipeline = BitcoinObservationPipeline::new(
+    let mut pipeline = BitcoinObservationPipeline::new(
         activation,
         &substrate,
         &network,
     )?;
-
-    let mut pipeline = pipeline;
 
     pipeline
         .miner_mut()
@@ -116,10 +114,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         PersistedEvent::Exile(event) => event.heritage,
 
         _ => {
-            return Err(Box::new(IoError::new(
+            return Err(IoError::new(
                 ErrorKind::InvalidData,
                 "initial miner constant is not a pre-receive Exile event",
-            )));
+            )
+            .into());
         }
     };
 
@@ -168,12 +167,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         for window in &mut windows {
             let substrate = window.substrate.clone();
 
-            // Propagate both error layers:
-            // 1. Observation/WebSocket errors.
-            // 2. The original SettlementError from the pipeline.
-            //
-            // Pipeline and EventBlock instrumentation is emitted directly
-            // by those components and remains visible on process stdout.
             stream
                 .stream(
                     &substrate,
