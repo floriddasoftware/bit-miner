@@ -88,30 +88,23 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         })?
         .clone();
 
-    // Create the observation pipeline.
-    // Explicitly coerce SettlementError into the main error type.
-    let mut pipeline = BitcoinObservationPipeline::new(
+    let flow = parse_flow(&flow_argument)?;
+
+    let pipeline = BitcoinObservationPipeline::new(
         activation,
         &substrate,
         &network,
-    )
-    .map_err(
-        |error| -> Box<dyn Error + Send + Sync> {
-            Box::new(error)
-        },
     )?;
 
-    // Establish the pre-receive Exile direction.
-    //
-    // The Exile constant is the blockchain direction.
-    // The later Receive event remains the post-receive direction.
+    let mut pipeline = pipeline;
+
     pipeline
         .miner_mut()
         .submit(&substrate, activation)?;
 
     let transaction = pipeline
-    .miner_mut()
-    .take_transaction()
+        .miner_mut()
+        .take_transaction()
         .ok_or_else(|| {
             IoError::new(
                 ErrorKind::NotFound,
@@ -123,13 +116,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         PersistedEvent::Exile(event) => event.heritage,
 
         _ => {
-            let error: Box<dyn Error + Send + Sync> =
-                Box::new(IoError::new(
-                    ErrorKind::InvalidData,
-                    "initial miner constant is not a pre-receive Exile event",
-                ));
-
-            return Err(error);
+            return Err(Box::new(IoError::new(
+                ErrorKind::InvalidData,
+                "initial miner constant is not a pre-receive Exile event",
+            )));
         }
     };
 
@@ -138,14 +128,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Scale::Global,
     );
 
-    // BitcoinEventBlock takes ownership of the pipeline and takes
-    // the inbound TCP receiver exactly once in its constructor.
     let mut event_block = BitcoinEventBlock::new(
         pipeline,
         blockchain,
     )?;
 
-    // Build render windows from the pipeline now owned by EventBlock.
     let mut windows = event_block
         .pipeline()
         .miner()
@@ -155,6 +142,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             RenderState::window(clip.substrate.clone())
         })
         .collect::<Vec<_>>();
+
+    println!(
+        "bitcoin_runtime=connected substrate={} activation={} network={} flow={}",
+        substrate,
+        activation,
+        network,
+        flow_argument,
+    );
+
+    println!(
+        "bitcoin_event_block=initialized height={} coordinate={} commitment={}",
+        event_block.blockchain_height(),
+        hex::encode(event_block.blockchain_coordinate()),
+        hex::encode(event_block.blockchain_commitment()),
+    );
 
     let mut stream = MempoolSpaceStream::connect(
         activation,
@@ -166,34 +168,19 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         for window in &mut windows {
             let substrate = window.substrate.clone();
 
-            let flow = parse_flow(&flow_argument)?;
-
-            match stream
+            // Propagate both error layers:
+            // 1. Observation/WebSocket errors.
+            // 2. The original SettlementError from the pipeline.
+            //
+            // Pipeline and EventBlock instrumentation is emitted directly
+            // by those components and remains visible on process stdout.
+            stream
                 .stream(
                     &substrate,
                     event_block.pipeline_mut(),
                     flow,
                 )
-                .await?
-            {
-                Ok(Some(_)) => {}
-
-                Ok(None) => {}
-
-                Err(error) => {
-                    eprintln!(
-                        "Pipeline settlement failed for {}: {}",
-                        substrate,
-                        error,
-                    );
-
-                    let error: Box<dyn Error + Send + Sync> =
-                        Box::new(error);
-
-                    // Stop the entire BitMiner run.
-                    return Err(error);
-                }
-            }
+                .await??;
         }
     }
 }
