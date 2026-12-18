@@ -88,7 +88,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         })?
         .clone();
 
-    let flow = parse_flow(&flow_argument)?;
+    parse_flow(&flow_argument)?;
 
     let mut pipeline = BitcoinObservationPipeline::new(
         activation,
@@ -166,6 +166,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     loop {
         for window in &mut windows {
             let substrate = window.substrate.clone();
+            let flow = parse_flow(&flow_argument)?;
 
             stream
                 .stream(
