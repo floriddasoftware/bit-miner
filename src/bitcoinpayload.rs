@@ -71,11 +71,63 @@ pub struct BitcoinMempoolEntry {
 }
 
 /// Internal mempool transaction.
+///
+/// Retains the complete Bitcoin transaction so consumers can inspect
+/// version, locktime, inputs, outputs, witness data and raw serialization.
+///
 /// `fee_mass` is QTM mass, not Bitcoin satoshis.
 #[derive(Clone, Debug)]
 pub struct MempoolEntry {
+    pub transaction: Transaction,
     pub payload: BitcoinPayload,
     pub fee_mass: u128,
+}
+
+impl MempoolEntry {
+    /// Return the complete consensus-serialized transaction.
+    ///
+    /// SegWit witness data is included when present.
+    #[inline(always)]
+    pub fn raw_transaction_bytes(&self) -> Vec<u8> {
+        bitcoin::consensus::serialize(&self.transaction)
+    }
+
+    /// Return the transaction ID.
+    #[inline(always)]
+    pub fn txid(&self) -> Txid {
+        self.transaction.compute_txid()
+    }
+
+    /// Return the transaction version.
+    #[inline(always)]
+    pub fn version(&self) -> bitcoin::transaction::Version {
+        self.transaction.version
+    }
+
+    /// Return the transaction locktime.
+    #[inline(always)]
+    pub fn lock_time(&self) -> bitcoin::absolute::LockTime {
+        self.transaction.lock_time
+    }
+
+    #[inline(always)]
+    pub fn input_count(&self) -> usize {
+        self.transaction.input.len()
+    }
+
+    #[inline(always)]
+    pub fn output_count(&self) -> usize {
+        self.transaction.output.len()
+    }
+
+    /// Return whether any input contains witness data.
+    #[inline(always)]
+    pub fn has_witness(&self) -> bool {
+        self.transaction
+            .input
+            .iter()
+            .any(|input| !input.witness.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +231,7 @@ impl BitcoinMempool {
         self.transactions.insert(
             txid,
             MempoolEntry {
+                transaction: transaction.clone(),
                 payload,
                 fee_mass,
             },
