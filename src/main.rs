@@ -168,6 +168,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             let window_substrate = window.substrate.clone();
             let flow = parse_flow(&flow_argument)?;
 
+            // Pipeline logs are emitted directly and remain unchanged.
             let outcome = stream
                 .stream(
                     &window_substrate,
@@ -177,7 +178,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .await?;
 
             match outcome {
-                Ok(_) => {}
+                Ok(Some(_)) | Ok(None) => {}
 
                 Err(error) => {
                     let message = error.to_string();
@@ -194,9 +195,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         return Ok(());
                     }
 
-                    eprintln!(
-                        "Bitcoin settlement failed: {message}"
-                    );
+                    // Propagate the actual SettlementError unchanged.
+                    return Err(error.into());
                 }
             }
         }
