@@ -1,3 +1,4 @@
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     error::Error,
@@ -49,6 +50,7 @@ use crate::{
 };
 
 pub type Blockchain = CoinType;
+
 pub type ObservationResult<T> =
     Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -75,47 +77,23 @@ pub enum BlockchainStream {
     Transactions,
 }
 
-/// Identifies the origin of a Bitcoin transaction observation.
-///
-/// The mode is part of the source identity, not the WebSocket
-/// subscription format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BitcoinObservationMode {
-    /// A generic externally configured WebSocket source.
     WebSocket,
-
-    /// Transactions finalized and notified by the local Miner.
     Substrate,
-
-    /// Transactions obtained from the EventBlock Bitcoin Core
-    /// getblocktemplate connection.
     BitcoinCoreTemplate,
-
-    /// Bitfeed transaction source.
     Bitfeed,
-
-    /// Mempool.space transaction source.
     MempoolSpace,
-
-    /// Electrum transaction subscription source.
     Electrum,
-
-    /// Blockstream transaction source.
     Blockstream,
 }
 
-/// WebSocket subscription format.
-///
-/// This is deliberately separate from BitcoinObservationMode:
-/// a source identifies the provider, while this enum identifies
-/// the subscription requested from that provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MempoolStreamMode {
     TransactionIds,
     FullTransactions,
 }
 
-/// Activation-scoped observation source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BitcoinObservationSource {
     pub activation: u64,
@@ -165,12 +143,6 @@ impl BitcoinObservationSource {
     }
 }
 
-/// An observed transaction is not automatically a finalized
-/// inbound mempool transaction.
-///
-/// Artifact observations must pass through settlement.
-/// Finalized transactions are notifications emitted after
-/// successful insertion into BitcoinMempool.
 #[derive(Clone, Debug)]
 pub enum BitcoinObservation {
     Artifact {
@@ -219,10 +191,6 @@ impl BitcoinObservation {
     }
 }
 
-/// EventBlock-scoped Bitcoin Core connection.
-///
-/// This wrapper associates the existing BitcoinCoreClient with
-/// the activation source that owns its template stream.
 pub struct BitcoinCoreTemplateStream {
     pub source: BitcoinObservationSource,
     pub client: Arc<BitcoinCoreClient>,
@@ -285,7 +253,6 @@ impl BitcoinCoreTemplateStream {
             revision: u64::MAX,
         };
 
-        // Queue transactions from the initial template immediately.
         stream.collect_template()?;
         stream.revision = revision;
 
@@ -302,7 +269,6 @@ impl BitcoinCoreTemplateStream {
         self.source
     }
 
-    /// Wait for the next transaction artifact from a new template.
     pub async fn next_observation(
         &mut self,
     ) -> ObservationResult<BitcoinObservation> {
@@ -366,11 +332,6 @@ impl BitcoinCoreTemplateStream {
     }
 }
 
-/// Mempool.space WebSocket transaction source.
-///
-/// This connector only produces external transaction artifacts.
-/// It does not insert transactions into the local mempool and does
-/// not persist transactions or publish WirePackets.
 pub struct MempoolSpaceStream {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     client: reqwest::Client,
@@ -382,10 +343,6 @@ pub struct MempoolSpaceStream {
 }
 
 impl MempoolSpaceStream {
-    /// Connect using an explicit activation-scoped source.
-    ///
-    /// This connector only accepts MempoolSpace mode. Bitcoin Core
-    /// templates use BitcoinCoreTemplateStream instead.
     pub async fn connect(
         source: BitcoinObservationSource,
         mode: MempoolStreamMode,
@@ -500,8 +457,6 @@ impl MempoolSpaceStream {
                 source,
             } => (transaction, source),
 
-            // Already-finalized transactions are notifications, not
-            // new external artifacts to settle a second time.
             BitcoinObservation::Finalized { .. } => {
                 return Ok(None);
             }
@@ -555,8 +510,12 @@ impl MempoolSpaceStream {
             .ok_or("Mempool.space WebSocket closed")??;
 
         let value: Value = match message {
-            Message::Text(text) => serde_json::from_str(text.as_ref())?,
-            Message::Binary(bytes) => serde_json::from_slice(&bytes)?,
+            Message::Text(text) => {
+                serde_json::from_str(text.as_ref())?
+            }
+            Message::Binary(bytes) => {
+                serde_json::from_slice(&bytes)?
+            }
             Message::Close(_) => {
                 return Err("Mempool.space WebSocket closed".into());
             }
@@ -568,89 +527,95 @@ impl MempoolSpaceStream {
         self.decode(&value).await
     }
 
-async fn decode(&mut self, value: &Value) -> ObservationResult<()> {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
+    async fn decode(
+        &mut self,
+        value: &Value,
+    ) -> ObservationResult<()> {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
 
-    for entry in added(value, "mempool-transactions")
-        .into_iter()
-        .flatten()
-    {
-        match entry
-            .get("hex")
-            .and_then(Value::as_str)
-            .map(decode_hex_transaction)
+        for entry in added(value, "mempool-transactions")
+            .into_iter()
+            .flatten()
         {
-            Some(Ok(transaction)) => {
-                self.pending.push_back(
-                    BitcoinObservation::Artifact {
-                        transaction,
-                        source: self.source,
-                    },
-                );
-                continue;
+            match entry
+                .get("hex")
+                .and_then(Value::as_str)
+                .map(decode_hex_transaction)
+            {
+                Some(Ok(transaction)) => {
+                    self.pending.push_back(
+                        BitcoinObservation::Artifact {
+                            transaction,
+                            source: self.source,
+                        },
+                    );
+                    continue;
+                }
+                Some(Err(_)) => {
+                    self.skipped = self.skipped.saturating_add(1);
+                }
+                None => {}
             }
-            Some(Err(_)) => {
-                self.skipped = self.skipped.saturating_add(1);
+
+            if let Some(id) = entry.get("txid").and_then(Value::as_str) {
+                if seen.insert(id.to_owned()) {
+                    ids.push(id.to_owned());
+                }
             }
-            None => {}
         }
 
-        if let Some(id) = entry.get("txid").and_then(Value::as_str) {
+        for id in added(value, "mempool-txids")
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
             if seen.insert(id.to_owned()) {
                 ids.push(id.to_owned());
             }
         }
-    }
 
-    for id in added(value, "mempool-txids")
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if seen.insert(id.to_owned()) {
-            ids.push(id.to_owned());
-        }
-    }
-
-    if let Some(id) = value.get("txid").and_then(Value::as_str) {
-        if seen.insert(id.to_owned()) {
-            ids.push(id.to_owned());
-        }
-    }
-
-    for id in ids {
-        let Ok(txid) = Txid::from_str(&id) else {
-            self.skipped = self.skipped.saturating_add(1);
-            continue;
-        };
-
-        match fetch_decode(
-            &self.client,
-            format!("{MEMPOOL_SPACE_API}/tx/{txid}/raw"),
-        )
-        .await
-        {
-            Ok(transaction) => {
-                self.pending.push_back(
-                    BitcoinObservation::Artifact {
-                        transaction,
-                        source: self.source,
-                    },
-                );
+        if let Some(id) = value.get("txid").and_then(Value::as_str) {
+            if seen.insert(id.to_owned()) {
+                ids.push(id.to_owned());
             }
-            Err(_) => {
+        }
+
+        for id in ids {
+            let Ok(txid) = Txid::from_str(&id) else {
                 self.skipped = self.skipped.saturating_add(1);
+                continue;
+            };
+
+            match fetch_decode(
+                &self.client,
+                format!("{MEMPOOL_SPACE_API}/tx/{txid}/raw"),
+            )
+            .await
+            {
+                Ok(transaction) => {
+                    self.pending.push_back(
+                        BitcoinObservation::Artifact {
+                            transaction,
+                            source: self.source,
+                        },
+                    );
+                }
+                Err(_) => {
+                    self.skipped = self.skipped.saturating_add(1);
+                }
             }
         }
+
+        Ok(())
     }
-
-    Ok(())
-}
-
+} // FIX: closes impl MempoolSpaceStream
 
 #[inline(always)]
-fn added<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+fn added<'a>(
+    value: &'a Value,
+    key: &str,
+) -> Option<&'a Vec<Value>> {
     value.get(key)?.get("added")?.as_array()
 }
 
@@ -658,7 +623,9 @@ fn added<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
 fn decode_hex_transaction(
     hex_tx: &str,
 ) -> ObservationResult<Transaction> {
-    Ok(bitcoin::consensus::deserialize(&hex::decode(hex_tx)?)?)
+    Ok(bitcoin::consensus::deserialize(
+        &hex::decode(hex_tx)?,
+    )?)
 }
 
 async fn fetch_decode(
@@ -676,11 +643,6 @@ async fn fetch_decode(
     Ok(bitcoin::consensus::deserialize(&raw)?)
 }
 
-
-/// Resolve an input's previous-output value and scriptPubKey.
-///
-/// Previous transactions are cached by txid so multiple inputs spending
-/// outputs from the same transaction require only one source lookup.
 pub(crate) async fn resolve_input_value(
     client: &reqwest::Client,
     txid: Txid,
@@ -729,8 +691,6 @@ pub(crate) async fn resolve_input_value(
     ))
 }
 
-
-
 #[inline(always)]
 fn fail(message: impl Into<String>) -> SettlementError {
     SettlementError::Backend(message.into())
@@ -756,10 +716,6 @@ fn submission_counter_file(
         .join(".submission_sequence")
 }
 
-/// Allocate the next zero-based submission index.
-///
-/// The counter file stores the next index to allocate. A missing file starts
-/// at zero. The budget check happens before the counter is persisted.
 fn next_persisted_submission(
     substrate: &str,
     activation: u64,
@@ -775,8 +731,17 @@ fn next_persisted_submission(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let key = (substrate.to_owned(), activation, network.to_owned());
-    let path = submission_counter_file(substrate, activation, network);
+    let key = (
+        substrate.to_owned(),
+        activation,
+        network.to_owned(),
+    );
+
+    let path = submission_counter_file(
+        substrate,
+        activation,
+        network,
+    );
 
     let disk_next = match fs::read_to_string(&path) {
         Ok(raw) => raw.trim().parse::<u64>().map_err(|error| {
@@ -794,7 +759,9 @@ fn next_persisted_submission(
         }
     };
 
-    let submission = disk_next.max(*gates.get(&key).unwrap_or(&0));
+    let submission = disk_next.max(
+        *gates.get(&key).unwrap_or(&0),
+    );
 
     if submission > max_events {
         return Err(fail(format!(
@@ -837,7 +804,9 @@ pub async fn refresh(
     let network = pipeline.network().to_owned();
 
     pipeline.miner().clip(substrate).ok_or_else(|| {
-        fail(format!("no active miner clip: substrate={substrate}"))
+        fail(format!(
+            "no active miner clip: substrate={substrate}"
+        ))
     })?;
 
     if observed.source.activation != activation {
@@ -847,8 +816,14 @@ pub async fn refresh(
         )));
     }
 
-    let budget = load_budget(substrate, activation, &network)
-        .map_err(|error| fail(format!("budget load failed: {error}")))?;
+    let budget = load_budget(
+        substrate,
+        activation,
+        &network,
+    )
+    .map_err(|error| {
+        fail(format!("budget load failed: {error}"))
+    })?;
 
     let submission = next_persisted_submission(
         substrate,
@@ -862,23 +837,30 @@ pub async fn refresh(
 
     let source = observed.source;
 
-    let Some((finalized, total_value_sat, confirmations)) =
-    pipeline.process(
-        client,
-        substrate,
-        observed,
-        flow,
-        authorization_states,
-        submission_index,
-    ).await?
+    let Some((
+        finalized,
+        total_value_sat,
+        confirmations,
+    )) = pipeline
+        .process(
+            client,
+            substrate,
+            observed,
+            flow,
+            authorization_states,
+            submission_index,
+        )
+        .await?
     else {
-    return Ok(None);
-   };
+        return Ok(None);
+    };
 
     let receipt = finalized
         .receipt
         .as_ref()
-        .ok_or_else(|| fail("finalized settlement has no receipt"))?;
+        .ok_or_else(|| {
+            fail("finalized settlement has no receipt")
+        })?;
 
     let commitment = receipt.event.qtm.commitment;
     let commitment_hex = hex::encode(commitment);
@@ -888,7 +870,9 @@ pub async fn refresh(
     let payload = finalized
         .payload
         .as_ref()
-        .ok_or_else(|| fail("finalized settlement has no Bitcoin payload"))?;
+        .ok_or_else(|| {
+            fail("finalized settlement has no Bitcoin payload")
+        })?;
 
     let txid = tx.compute_txid();
 
@@ -926,7 +910,8 @@ pub async fn refresh(
         pipeline.miner().mempool().len(),
     );
 
-    let transaction_bytes = bitcoin::consensus::serialize(tx);
+    let transaction_bytes =
+        bitcoin::consensus::serialize(tx);
 
     persist_psbt(
         substrate,
@@ -941,7 +926,6 @@ pub async fn refresh(
         ))
     })?;
 
-    // Persist outputs in their original transaction order.
     let outputs = payload
         .outputs
         .iter()
@@ -967,30 +951,29 @@ pub async fn refresh(
         ))
     })?;
 
-
     for input in &payload.inputs {
-    let persisted = &input.persisted;
+        let persisted = &input.persisted;
 
-    persist_input(
-        substrate,
-        activation,
-        &network,
-        submission,
-        persisted.input_index,
-        &persisted.previous_output_txid,
-        persisted.previous_output_vout,
-        persisted.value,
-        &persisted.script_sig,
-        &persisted.witness,
-        persisted.sequence,
-    )
-    .map_err(|error| {
-        fail(format!(
-            "input persistence failed: submission={submission} input={}: {error}",
+        persist_input(
+            substrate,
+            activation,
+            &network,
+            submission,
             persisted.input_index,
-        ))
-    })?;
-}
+            &persisted.previous_output_txid,
+            persisted.previous_output_vout,
+            persisted.value,
+            &persisted.script_sig,
+            &persisted.witness,
+            persisted.sequence,
+        )
+        .map_err(|error| {
+            fail(format!(
+                "input persistence failed: submission={submission} input={}: {error}",
+                persisted.input_index,
+            ))
+        })?;
+    }
 
     let generated = finalized.wire_packets(commitment);
     let mut packet_bytes = Vec::new();
@@ -1065,7 +1048,6 @@ pub async fn refresh(
     )))
 }
 
-/// Decode a length-prefixed WirePacket blob.
 pub fn decode_wirepackets(
     bytes: &[u8],
 ) -> Result<Vec<WirePacket>, SettlementError> {
@@ -1075,15 +1057,21 @@ pub fn decode_wirepackets(
     while !rest.is_empty() {
         let (header, tail) = rest
             .split_at_checked(4)
-            .ok_or_else(|| fail("truncated wire-packet header"))?;
+            .ok_or_else(|| {
+                fail("truncated wire-packet header")
+            })?;
 
         let len = u32::from_be_bytes(
             header
                 .try_into()
-                .map_err(|_| fail("invalid wire-packet header"))?,
+                .map_err(|_| {
+                    fail("invalid wire-packet header")
+                })?,
         ) as usize;
 
-        if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE).contains(&len) {
+        if !(WirePacket::MIN_SIZE..=WirePacket::MAX_SIZE)
+            .contains(&len)
+        {
             return Err(fail(format!(
                 "invalid WirePacket length: {len}"
             )));
@@ -1091,7 +1079,9 @@ pub fn decode_wirepackets(
 
         let (frame, tail) = tail
             .split_at_checked(len)
-            .ok_or_else(|| fail("truncated WirePacket payload"))?;
+            .ok_or_else(|| {
+                fail("truncated WirePacket payload")
+            })?;
 
         packets.push(
             WirePacket::deserialize(frame)
