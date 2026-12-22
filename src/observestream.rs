@@ -32,10 +32,8 @@ use qp_hd::{
     },
     pathsregistry::CoinType,
     qp44::Flow,
-    PersistedEvent,
 };
 
-use qtm_graph::graph::scale::Scale;
 
 use crate::{
     bitcoinevent_block::BitcoinEventBlock,
@@ -50,7 +48,6 @@ use crate::{
     sharedtypes::AuthorizationState,
     BitcoinObservationPipeline,
     CapturedFlow,
-    RenderState,
 };
 
 pub type Blockchain = CoinType;
