@@ -5,7 +5,7 @@ use std::{
     io,
     path::PathBuf,
     str::FromStr,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
@@ -35,6 +35,7 @@ use qp_hd::{
 };
 
 use crate::{
+    bitcoinclient::BitcoinCoreClient,
     broadcast::{FinalizedSettlement, WirePacket},
     observebitcointransaction::ObservedBitcoinTransaction,
     settlement::{ConfirmationReport, SettlementError},
