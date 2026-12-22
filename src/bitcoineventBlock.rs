@@ -146,11 +146,10 @@ pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
 
-    // Exclusive ownership of the miner's inbound TCP receiver.
     inbound: tokio::sync::mpsc::UnboundedReceiver<WirePacket>,
-
-    // Retain packets belonging to other transactions.
     inbound_packets: HashMap<OutPoint, WirePacket>,
+
+    stream: Option<MempoolSpaceStream>,
 }
 
 impl BitcoinEventBlock {
