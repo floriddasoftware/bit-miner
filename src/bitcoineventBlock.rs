@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures_util::future::select_all;
-
+use qp_hd::PersistedEvent;
 use bitcoin::{
     block::{Header as BlockHeader, Version},
     hashes::{sha256, sha256d, Hash},
