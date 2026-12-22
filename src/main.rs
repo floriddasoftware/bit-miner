@@ -13,7 +13,12 @@ use qtm_graph::graph::scale::Scale;
 
 use bit_miner::{
     bitcoinevent_block::BitcoinEventBlock,
-    observestream::MempoolStreamMode,
+    miner::Miner,
+    observestream::{
+        MempoolSpaceStream,
+        MempoolStreamMode,
+    },
+    settlement::SettlementError,
     BitcoinObservationPipeline,
     RenderState,
 };
@@ -48,18 +53,23 @@ fn parse_flow(value: &str) -> Result<Flow, IoError> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn main() -> Result<(), SettlementError> {
     let _ = rustls::crypto::ring::default_provider()
         .install_default();
 
     let args = std::env::args().collect::<Vec<_>>();
 
     let activation = args
-        .get(1)
-        .ok_or_else(|| {
-            IoError::new(ErrorKind::InvalidInput, "missing activation")
-        })?
-        .parse::<u64>()?;
+    .get(1)
+    .ok_or_else(|| {
+        IoError::new(ErrorKind::InvalidInput, "missing activation")
+    })?
+    .parse::<u64>()
+    .map_err(|error| {
+        SettlementError::Backend(format!(
+            "invalid activation: {error}"
+        ))
+    })?;
 
     let substrate = args
         .get(2)
