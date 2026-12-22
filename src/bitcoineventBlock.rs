@@ -6,8 +6,7 @@ use std::{
     time::Duration,
 };
 
-use crate::broadcast::WirePacket;
-use crate::bitcoinclient::BitcoinCoreClient;
+use futures_util::future::select_all;
 
 use bitcoin::{
     block::{Header as BlockHeader, Version},
@@ -23,21 +22,24 @@ use qp_hd::commands::{load_budget, load_outputs, load_psbt};
 use qp_hd::protocolvalue::Qtm;
 
 use crate::{
-    bitcoinpayload::{BitcoinMempoolEntry, BitcoinPayload},
-    bit_block,
-    bitcoin_observation_pipeline::BitcoinObservationPipeline,
-};
-use crate::{
     bitcoinclient::{
         BitcoinClientIdentity,
         BitcoinCoreClient,
     },
+    bitcoinpayload::{BitcoinMempoolEntry, BitcoinPayload},
+    bit_block,
+    bitcoin_observation_pipeline::BitcoinObservationPipeline,
+    broadcast::WirePacket,
     observestream::{
+        BitcoinObservation,
         BitcoinObservationSource,
         MempoolSpaceStream,
         MempoolStreamMode,
+        ObservationResult,
+        PipelineOutcome,
     },
 };
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcoinHistoryEntry {
@@ -157,10 +159,12 @@ pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
 
+    bitcoin_client: Option<BitcoinCoreClient>,
+
     inbound: tokio::sync::mpsc::UnboundedReceiver<WirePacket>,
     inbound_packets: HashMap<OutPoint, WirePacket>,
 
-    stream: Option<MempoolSpaceStream>,
+    streams: Vec<MempoolSpaceStream>,
 }
 
 impl BitcoinEventBlock {
@@ -169,7 +173,6 @@ impl BitcoinEventBlock {
         mut pipeline: BitcoinObservationPipeline,
         blockchain: Direction,
     ) -> io::Result<Self> {
-
         let inbound = pipeline
             .miner_mut()
             .take_inbound()
@@ -179,13 +182,14 @@ impl BitcoinEventBlock {
                     "inbound TCP receiver already taken",
                 )
             })?;
+
         Ok(Self {
             pipeline,
             blockchain,
             bitcoin_client: None,
             inbound,
             inbound_packets: HashMap::new(),
-            stream: None,
+            streams: Vec::new(),
         })
     }
 
@@ -294,23 +298,15 @@ impl BitcoinEventBlock {
     }
     
     
-    /// Connect the EventBlock-owned Mempool.space WebSocket.
-    /// This connection produces external transaction artifacts.
-    /// Settlement, mempool insertion, persistence and WirePacket
-    /// publication remain in the existing pipeline.
-
+        /// Connect and retain one Mempool.space subscription.
+    ///
+    /// Each subscription belongs to this EventBlock. Duplicate
+    /// subscription modes are not opened again.
     pub async fn connect_mempool_space(
         &mut self,
         source: BitcoinObservationSource,
         mode: MempoolStreamMode,
     ) -> io::Result<()> {
-        if self.stream.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Mempool.space stream is already connected to this EventBlock",
-            ));
-        }
-
         if source.activation != self.pipeline.activation() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -322,43 +318,135 @@ impl BitcoinEventBlock {
             ));
         }
 
-        let stream = MempoolSpaceStream::connect(source, mode)
+        if self
+            .streams
+            .iter()
+            .any(|stream| stream.mode() == mode)
+        {
+            return Ok(());
+        }
 
+        let stream = MempoolSpaceStream::connect(source, mode)
             .await
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     format!(
-                        "Mempool.space WebSocket connection failed: {error}"
+                        "Mempool.space WebSocket connection failed for mode={mode:?}: {error}"
                     ),
                 )
             })?;
+
         println!(
-            "mempool_space=attached activation={} mode={:?}",
+            "mempool_space=attached activation={} mode={mode:?}",
             source.activation,
-            mode,
         );
-        self.stream = Some(stream);
+
+        self.streams.push(stream);
+
         Ok(())
     }
-    
-    
-      #[inline(always)]
+
+    #[inline(always)]
     pub fn bitcoin_client(&self) -> Option<&BitcoinCoreClient> {
         self.bitcoin_client.as_ref()
     }
 
     #[inline(always)]
-
-    pub fn mempool_space_stream(&self) -> Option<&MempoolSpaceStream> {
-        self.stream.as_ref()
+    pub fn mempool_space_stream(
+        &self,
+    ) -> Option<&MempoolSpaceStream> {
+        self.streams.first()
     }
 
     #[inline(always)]
     pub fn mempool_space_stream_mut(
         &mut self,
     ) -> Option<&mut MempoolSpaceStream> {
-        self.stream.as_mut()
+        self.streams.first_mut()
+    }
+
+    #[inline(always)]
+    pub fn mempool_space_streams(
+        &self,
+    ) -> &[MempoolSpaceStream] {
+        &self.streams
+    }
+    
+    /// Run the EventBlock-owned Mempool.space observation streams.
+    ///
+    /// The EventBlock:
+    /// - establishes any requested subscriptions not already connected;
+    /// - waits for the next observation from its active subscriptions;
+    /// - passes the observation into the existing settlement pipeline;
+    /// - returns the original settlement outcome to the caller.
+    ///
+    /// The caller does not own a WebSocket or a stream client.
+    pub async fn stream(
+        &mut self,
+        substrate: &str,
+        flow: qp_hd::qp44::Flow,
+        modes: &[MempoolStreamMode],
+    ) -> ObservationResult<PipelineOutcome> {
+        if modes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "at least one Mempool.space stream mode is required",
+            )
+            .into());
+        }
+
+        let source = BitcoinObservationSource::mempool_space(
+            self.pipeline.activation(),
+        );
+
+        for mode in modes.iter().copied() {
+            self.connect_mempool_space(source, mode)
+                .await?;
+        }
+
+        if self.streams.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "EventBlock has no active Mempool.space subscriptions",
+            )
+            .into());
+        }
+
+        // Wait on every active subscription concurrently. Only the
+        // winning stream is subsequently borrowed for processing.
+        let (stream_index, observation) = {
+            let futures = self
+                .streams
+                .iter_mut()
+                .enumerate()
+                .map(|(index, stream)| {
+                    Box::pin(async move {
+                        (index, stream.next_observation().await)
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let ((index, observation), _, remaining) =
+                select_all(futures).await;
+
+            drop(remaining);
+
+            (index, observation)
+        };
+
+        let observation = observation?;
+
+        let outcome = self.streams[stream_index]
+            .process_observation(
+                substrate,
+                &mut self.pipeline,
+                observation,
+                flow,
+            )
+            .await;
+
+        Ok(outcome)
     }
     
 
