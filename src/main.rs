@@ -1,3 +1,4 @@
+
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind},
@@ -12,11 +13,7 @@ use qtm_graph::graph::scale::Scale;
 
 use bit_miner::{
     bitcoinevent_block::BitcoinEventBlock,
-    miner::Miner,
-    observestream::{
-        MempoolSpaceStream,
-        MempoolStreamMode,
-    },
+    observestream::MempoolStreamMode,
     BitcoinObservationPipeline,
     RenderState,
 };
@@ -88,7 +85,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         })?
         .clone();
 
-    parse_flow(&flow_argument)?;
+    let flow = parse_flow(&flow_argument)?;
 
     let mut pipeline = BitcoinObservationPipeline::new(
         activation,
@@ -122,28 +119,31 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     };
 
-    let blockchain = Miner::direction(
-        sender_heritage,
-        Scale::Global,
-    );
+    // RenderState owns the initial Direction for this event block.
+    let mut window = RenderState::window(substrate.clone());
+
+    window.frames(sender_heritage, Scale::Global);
+
+    let blockchain = window.direction.take().ok_or_else(|| {
+        IoError::new(
+            ErrorKind::InvalidData,
+            "RenderState did not initialize its blockchain direction",
+        )
+    })?;
 
     let mut event_block = BitcoinEventBlock::new(
         pipeline,
         blockchain,
     )?;
 
-    let mut windows = event_block
-        .pipeline()
-        .miner()
-        .clips()
-        .iter()
-        .map(|clip| {
-            RenderState::window(clip.substrate.clone())
-        })
-        .collect::<Vec<_>>();
+    // One event-block-owned connection can subscribe to multiple modes.
+    let stream_modes = [
+        MempoolStreamMode::TransactionIds,
+        MempoolStreamMode::FullTransactions,
+    ];
 
     println!(
-        "bitcoin_runtime=connected substrate={} activation={} network={} flow={}",
+        "bitcoin_runtime=initialized substrate={} activation={} network={} flow={}",
         substrate,
         activation,
         network,
@@ -157,47 +157,45 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         hex::encode(event_block.blockchain_commitment()),
     );
 
-    let mut stream = MempoolSpaceStream::connect(
+    // The EventBlock owns all external stream clients and connection
+    // lifecycles. No WebSocket client is created or retained by main.
+    println!(
+        "bitcoin_event_block=starting_stream substrate={} activation={} network={} modes={}",
+        substrate,
         activation,
-        MempoolStreamMode::TransactionIds,
-    )
-    .await?;
+        network,
+        stream_modes.len(),
+    );
 
     loop {
-        for window in &mut windows {
-            let window_substrate = window.substrate.clone();
-            let flow = parse_flow(&flow_argument)?;
+        let outcome = event_block
+            .stream(
+                &window.substrate,
+                flow,
+                &stream_modes,
+            )
+            .await?;
 
-            // Pipeline logs are emitted directly and remain unchanged.
-            let outcome = stream
-                .stream(
-                    &window_substrate,
-                    event_block.pipeline_mut(),
-                    flow,
-                )
-                .await?;
+        match outcome {
+            Ok(Some(_)) | Ok(None) => {}
 
-            match outcome {
-                Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                let message = error.to_string();
 
-                Err(error) => {
-                    let message = error.to_string();
+                if message.starts_with("submission budget exhausted:") {
+                    println!(
+                        "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
+                        window.substrate,
+                        activation,
+                        network,
+                        message,
+                    );
 
-                    if message.starts_with("submission budget exhausted:") {
-                        println!(
-                            "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
-                            window_substrate,
-                            activation,
-                            network,
-                            message,
-                        );
-
-                        return Ok(());
-                    }
-
-                    // Propagate the actual SettlementError unchanged.
-                    return Err(error.into());
+                    return Ok(());
                 }
+
+                // Preserve and propagate the original settlement error.
+                return Err(error.into());
             }
         }
     }
