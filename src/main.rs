@@ -1,3 +1,4 @@
+
 use std::io::{Error as IoError, ErrorKind};
 
 use qp_hd::{
@@ -89,6 +90,9 @@ async fn main() -> Result<(), SettlementError> {
 
     let flow = parse_flow(&flow_argument)?;
 
+    let captured_flow =
+        BitcoinObservationPipeline::capture_flow(flow);
+
     let mut pipeline = BitcoinObservationPipeline::new(
         activation,
         &substrate,
@@ -165,37 +169,37 @@ async fn main() -> Result<(), SettlementError> {
     );
 
     loop {
-    let outcome = event_block
-        .stream(
-            &window.substrate,
-            flow.clone(),
-            &stream_modes,
-        )
-        .await
-        .map_err(|error| {
-            SettlementError::Backend(error.to_string())
-        })?;
+        let outcome = event_block
+            .stream(
+                &window.substrate,
+                captured_flow.into_flow(),
+                &stream_modes,
+            )
+            .await
+            .map_err(|error| {
+                SettlementError::Backend(error.to_string())
+            })?;
 
-    match outcome {
-        Ok(Some(_)) | Ok(None) => {}
+        match outcome {
+            Ok(Some(_)) | Ok(None) => {}
 
-        Err(error) => {
-            let message = error.to_string();
+            Err(error) => {
+                let message = error.to_string();
 
-            if message.starts_with("submission budget exhausted:") {
-                println!(
-                    "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
-                    window.substrate,
-                    activation,
-                    network,
-                    message,
-                );
+                if message.starts_with("submission budget exhausted:") {
+                    println!(
+                        "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
+                        window.substrate,
+                        activation,
+                        network,
+                        message,
+                    );
 
-                return Ok(());
+                    return Ok(());
+                }
+
+                return Err(error);
             }
-
-            return Err(error);
         }
     }
-}
 }
