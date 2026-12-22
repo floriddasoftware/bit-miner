@@ -1,4 +1,3 @@
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     error::Error,
@@ -33,9 +32,13 @@ use qp_hd::{
     },
     pathsregistry::CoinType,
     qp44::Flow,
+    PersistedEvent,
 };
 
+use qtm_graph::graph::scale::Scale;
+
 use crate::{
+    bitcoinevent_block::BitcoinEventBlock,
     bitcoinclient::{
         BitcoinClientIdentity,
         BitcoinCoreClient,
@@ -47,6 +50,7 @@ use crate::{
     sharedtypes::AuthorizationState,
     BitcoinObservationPipeline,
     CapturedFlow,
+    RenderState,
 };
 
 pub type Blockchain = CoinType;
@@ -1099,3 +1103,148 @@ pub fn decode_wirepackets(
 
     Ok(packets)
 }
+
+
+
+/// Runs the Bit-miner runtime in-process.
+///
+/// This is the library equivalent of the binary entry point.
+/// It accepts the same runtime arguments:
+/// activation, substrate, network, and flow.
+///
+/// Pipeline initialization and settlement remain delegated to
+/// BitcoinObservationPipeline and BitcoinEventBlock. The runtime
+/// only initializes the blockchain direction and drives the
+/// existing EventBlock observation stream.
+pub async fn run_bitcoin_runtime(
+    activation: u64,
+    substrate: String,
+    network: String,
+    flow: Flow,
+) -> ObservationResult<()> {
+    let _ = rustls::crypto::ring::default_provider()
+        .install_default();
+
+    let flow_label = match &flow {
+        Flow::Receive => "receive".to_owned(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
+
+    let captured_flow =
+        BitcoinObservationPipeline::capture_flow(flow);
+
+    let mut pipeline = BitcoinObservationPipeline::new(
+        activation,
+        &substrate,
+        &network,
+    )?;
+
+    pipeline
+        .miner_mut()
+        .submit(&substrate, activation)?;
+
+    let transaction = pipeline
+        .miner_mut()
+        .take_transaction()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "miner did not retain its initial QuantumTransaction",
+            )
+        })?;
+
+    let sender_heritage = match transaction.constant {
+        PersistedEvent::Exile(event) => event.heritage,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "initial miner constant is not a pre-receive Exile event",
+            )
+            .into());
+        }
+    };
+
+    let mut window = RenderState::window(substrate.clone());
+
+    window.frames(sender_heritage, Scale::Global);
+
+    let blockchain = window.direction.take().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RenderState did not initialize its blockchain direction",
+        )
+    })?;
+
+    let mut event_block = BitcoinEventBlock::new(
+        pipeline,
+        blockchain,
+    )?;
+
+    let stream_modes = [
+        MempoolStreamMode::TransactionIds,
+        MempoolStreamMode::FullTransactions,
+    ];
+
+    println!(
+        "bitcoin_runtime=initialized substrate={} activation={} network={} flow={}",
+        substrate,
+        activation,
+        network,
+        flow_label,
+    );
+
+    println!(
+        "bitcoin_event_block=initialized height={} coordinate={} commitment={}",
+        event_block.blockchain_height(),
+        hex::encode(event_block.blockchain_coordinate()),
+        hex::encode(event_block.blockchain_commitment()),
+    );
+
+    println!(
+        "bitcoin_event_block=starting_stream substrate={} activation={} network={} modes={}",
+        substrate,
+        activation,
+        network,
+        stream_modes.len(),
+    );
+
+    loop {
+        // The EventBlock owns the observation streams and delegates
+        // observations to the existing pipeline settlement logic.
+        //
+        // The outer error is an observation/stream error.
+        // The inner error is the original SettlementError.
+        let outcome = event_block
+            .stream(
+                &window.substrate,
+                captured_flow.into_flow(),
+                &stream_modes,
+            )
+            .await?;
+
+        match outcome {
+            Ok(Some(_)) | Ok(None) => {}
+
+            Err(error) => {
+                let message = error.to_string();
+
+                if message.starts_with("submission budget exhausted:") {
+                    println!(
+                        "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
+                        window.substrate,
+                        activation,
+                        network,
+                        message,
+                    );
+
+                    return Ok(());
+                }
+
+                // Return the original settlement error. Do not wrap it
+                // in SettlementError::Backend or replace its message.
+                return Err(Box::new(error));
+            }
+        }
+    }
+}
+
