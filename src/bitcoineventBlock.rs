@@ -27,6 +27,17 @@ use crate::{
     bit_block,
     bitcoin_observation_pipeline::BitcoinObservationPipeline,
 };
+use crate::{
+    bitcoinclient::{
+        BitcoinClientIdentity,
+        BitcoinCoreClient,
+    },
+    observestream::{
+        BitcoinObservationSource,
+        MempoolSpaceStream,
+        MempoolStreamMode,
+    },
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcoinHistoryEntry {
@@ -158,6 +169,7 @@ impl BitcoinEventBlock {
         mut pipeline: BitcoinObservationPipeline,
         blockchain: Direction,
     ) -> io::Result<Self> {
+
         let inbound = pipeline
             .miner_mut()
             .take_inbound()
@@ -167,16 +179,188 @@ impl BitcoinEventBlock {
                     "inbound TCP receiver already taken",
                 )
             })?;
-
         Ok(Self {
             pipeline,
             blockchain,
+            bitcoin_client: None,
             inbound,
             inbound_packets: HashMap::new(),
+            stream: None,
         })
     }
 
 
+
+    /// Establish and retain this EventBlock's Bitcoin Core connection.
+    /// The identity is supplied by the caller so substrate, activation,
+    /// network and flow are not inferred or hardcoded here.
+
+    pub async fn connect_bitcoin_core(
+        &mut self,
+        identity: BitcoinClientIdentity,
+        rpc_url: impl Into<String>,
+        rpc_user: impl Into<String>,
+        rpc_password: impl Into<String>,
+    ) -> io::Result<()> {
+
+        if self.bitcoin_client.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Bitcoin Core client is already connected to this EventBlock",
+            ));
+        }
+
+        if identity.activation != self.pipeline.activation() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Bitcoin Core activation mismatch: identity={} EventBlock={}",
+                    identity.activation,
+                    self.pipeline.activation(),
+
+                ),
+
+            ));
+
+        }
+
+        if identity.network != self.pipeline.network() {
+
+            return Err(io::Error::new(
+
+                io::ErrorKind::InvalidInput,
+
+                format!(
+
+                    "Bitcoin Core network mismatch: identity={} EventBlock={}",
+
+                    identity.network,
+
+                    self.pipeline.network(),
+
+                ),
+
+            ));
+
+        }
+
+        if self.pipeline.miner().clip(&identity.substrate).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "active miner clip not found: substrate={}",
+                    identity.substrate,
+                ),
+            ));
+        }
+
+        let client = BitcoinCoreClient::connect(
+
+            identity.clone(),
+            rpc_url,
+            rpc_user,
+            rpc_password,
+        )
+
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "Bitcoin Core connection failed for substrate={} activation={} network={} flow={}: {error}",
+                    identity.substrate,
+                    identity.activation,
+                    identity.network,
+                    identity.flow,
+                ),
+            )
+        })?;
+
+        let state = client.current_state();
+
+        println!(
+            "bitcoin_core=connected substrate={} activation={} network={} flow={} tip_height={} tip_hash={} candidate_height={} revision={}",
+            identity.substrate,
+            identity.activation,
+            identity.network,
+            identity.flow,
+            state.tip.height,
+            state.tip.hash,
+            state.candidate_height,
+            state.revision,
+        );
+        self.bitcoin_client = Some(client);
+        Ok(())
+    }
+    
+    
+    /// Connect the EventBlock-owned Mempool.space WebSocket.
+    /// This connection produces external transaction artifacts.
+    /// Settlement, mempool insertion, persistence and WirePacket
+    /// publication remain in the existing pipeline.
+
+    pub async fn connect_mempool_space(
+        &mut self,
+        source: BitcoinObservationSource,
+        mode: MempoolStreamMode,
+    ) -> io::Result<()> {
+        if self.stream.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Mempool.space stream is already connected to this EventBlock",
+            ));
+        }
+
+        if source.activation != self.pipeline.activation() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Mempool.space activation mismatch: source={} EventBlock={}",
+                    source.activation,
+                    self.pipeline.activation(),
+                ),
+            ));
+        }
+
+        let stream = MempoolSpaceStream::connect(source, mode)
+
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!(
+                        "Mempool.space WebSocket connection failed: {error}"
+                    ),
+                )
+            })?;
+        println!(
+            "mempool_space=attached activation={} mode={:?}",
+            source.activation,
+            mode,
+        );
+        self.stream = Some(stream);
+        Ok(())
+    }
+    
+    
+      #[inline(always)]
+    pub fn bitcoin_client(&self) -> Option<&BitcoinCoreClient> {
+        self.bitcoin_client.as_ref()
+    }
+
+    #[inline(always)]
+
+    pub fn mempool_space_stream(&self) -> Option<&MempoolSpaceStream> {
+        self.stream.as_ref()
+    }
+
+    #[inline(always)]
+    pub fn mempool_space_stream_mut(
+        &mut self,
+    ) -> Option<&mut MempoolSpaceStream> {
+        self.stream.as_mut()
+    }
+    
 
 
     #[inline(always)]
@@ -441,19 +625,28 @@ pub fn bitcoin_block_merkle_root(
 
 /// Construct a new Bitcoin header for this EventBlock.
 ///
-/// This is a creation-time operation only. The Bitcoin Core tip
-/// is captured as the parent hash and must not be fetched again
-/// when this EventBlock is retrieved through Electrum.
+/// This is a creation-time operation only. The retained Bitcoin Core
+/// client's tip is captured as the parent hash and must not be fetched
+/// again when this EventBlock is retrieved through Electrum.
 ///
 /// Timestamp is derived from the Direction's EventMap runtime.
 /// The Merkle root comes from this EventBlock's indexed submissions.
 pub fn create_bitcoin_block_header(
     &self,
-    bitcoin_client: &BitcoinCoreClient,
     version: Version,
     bits: CompactTarget,
     nonce: u32,
 ) -> io::Result<BlockHeader> {
+    let bitcoin_client = self
+        .bitcoin_client
+        .as_ref()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Bitcoin Core client is not connected to this EventBlock",
+            )
+        })?;
+
     let current_tip = bitcoin_client
         .refresh_tip()
         .map_err(|error| {
@@ -464,24 +657,26 @@ pub fn create_bitcoin_block_header(
         })?;
 
     let time = self
-    .blockchain
-    .event
-    .runtime()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map_err(|error| {
+        .blockchain
+        .event
+        .runtime()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "EventMap runtime precedes UNIX epoch: {error}"
+                ),
+            )
+        })?
+        .as_secs();
+
+    let time = u32::try_from(time).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("EventMap runtime precedes UNIX epoch: {error}"),
+            "EventMap runtime does not fit Bitcoin header timestamp",
         )
-    })?
-    .as_secs();
-
-let time = u32::try_from(time).map_err(|_| {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "EventMap runtime does not fit Bitcoin header timestamp",
-    )
-})?;
+    })?;
 
     let substrate = self
         .pipeline
@@ -511,7 +706,6 @@ let time = u32::try_from(time).map_err(|_| {
         nonce,
     })
 }
-
 
     pub fn blockchain_scripthash_get_balance(
         &self,
