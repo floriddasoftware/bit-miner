@@ -494,12 +494,23 @@ impl MempoolSpaceStream {
         observation: BitcoinObservation,
         flow: Flow,
     ) -> PipelineOutcome {
-        let BitcoinObservation::Transaction(transaction) = observation;
+        let (transaction, source) = match observation {
+            BitcoinObservation::Artifact {
+                transaction,
+                source,
+            } => (transaction, source),
+
+            // Already-finalized transactions are notifications, not
+            // new external artifacts to settle a second time.
+            BitcoinObservation::Finalized { .. } => {
+                return Ok(None);
+            }
+        };
 
         let observed =
             ObservedBitcoinTransaction::from_observedtransaction(
                 transaction,
-                self.source,
+                source,
             );
 
         let flow = BitcoinObservationPipeline::capture_flow(flow);
@@ -557,78 +568,86 @@ impl MempoolSpaceStream {
         self.decode(&value).await
     }
 
-    async fn decode(&mut self, value: &Value) -> ObservationResult<()> {
-        let mut ids = Vec::new();
-        let mut seen = HashSet::new();
+async fn decode(&mut self, value: &Value) -> ObservationResult<()> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
 
-        for entry in added(value, "mempool-transactions")
-            .into_iter()
-            .flatten()
+    for entry in added(value, "mempool-transactions")
+        .into_iter()
+        .flatten()
+    {
+        match entry
+            .get("hex")
+            .and_then(Value::as_str)
+            .map(decode_hex_transaction)
         {
-            match entry
-                .get("hex")
-                .and_then(Value::as_str)
-                .map(decode_hex_transaction)
-            {
-                Some(Ok(transaction)) => {
-                    self.pending.push_back(
-                        BitcoinObservation::Transaction(transaction),
-                    );
-                    continue;
-                }
-                Some(Err(_)) => {
-                    self.skipped = self.skipped.saturating_add(1);
-                }
-                None => {}
-            }
-
-            if let Some(id) = entry.get("txid").and_then(Value::as_str) {
-                if seen.insert(id.to_owned()) {
-                    ids.push(id.to_owned());
-                }
-            }
-        }
-
-        for id in added(value, "mempool-txids")
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if seen.insert(id.to_owned()) {
-                ids.push(id.to_owned());
-            }
-        }
-
-        if let Some(id) = value.get("txid").and_then(Value::as_str) {
-            if seen.insert(id.to_owned()) {
-                ids.push(id.to_owned());
-            }
-        }
-
-        for id in ids {
-            let Ok(txid) = Txid::from_str(&id) else {
-                self.skipped = self.skipped.saturating_add(1);
+            Some(Ok(transaction)) => {
+                self.pending.push_back(
+                    BitcoinObservation::Artifact {
+                        transaction,
+                        source: self.source,
+                    },
+                );
                 continue;
-            };
-
-            match fetch_decode(
-                &self.client,
-                format!("{MEMPOOL_SPACE_API}/tx/{txid}/raw"),
-            )
-            .await
-            {
-                Ok(transaction) => self.pending.push_back(
-                    BitcoinObservation::Transaction(transaction),
-                ),
-                Err(_) => {
-                    self.skipped = self.skipped.saturating_add(1);
-                }
             }
+            Some(Err(_)) => {
+                self.skipped = self.skipped.saturating_add(1);
+            }
+            None => {}
         }
 
-        Ok(())
+        if let Some(id) = entry.get("txid").and_then(Value::as_str) {
+            if seen.insert(id.to_owned()) {
+                ids.push(id.to_owned());
+            }
+        }
     }
+
+    for id in added(value, "mempool-txids")
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if seen.insert(id.to_owned()) {
+            ids.push(id.to_owned());
+        }
+    }
+
+    if let Some(id) = value.get("txid").and_then(Value::as_str) {
+        if seen.insert(id.to_owned()) {
+            ids.push(id.to_owned());
+        }
+    }
+
+    for id in ids {
+        let Ok(txid) = Txid::from_str(&id) else {
+            self.skipped = self.skipped.saturating_add(1);
+            continue;
+        };
+
+        match fetch_decode(
+            &self.client,
+            format!("{MEMPOOL_SPACE_API}/tx/{txid}/raw"),
+        )
+        .await
+        {
+            Ok(transaction) => {
+                self.pending.push_back(
+                    BitcoinObservation::Artifact {
+                        transaction,
+                        source: self.source,
+                    },
+                );
+            }
+            Err(_) => {
+                self.skipped = self.skipped.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(())
 }
+
 
 #[inline(always)]
 fn added<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
