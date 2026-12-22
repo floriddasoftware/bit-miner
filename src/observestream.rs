@@ -302,7 +302,7 @@ impl BitcoinCoreTemplateStream {
         let template = state.template.as_ref();
 
         for entry in &template.transactions {
-            let transaction = entry.transaction.clone();
+            let transaction = entry.transaction().clone();
             let txid = transaction.compute_txid();
 
             if !self.seen.insert(txid) {
@@ -881,6 +881,7 @@ pub async fn refresh(
         .mempool_mut()
         .insert(
             tx,
+            commitment,
             payload.clone(),
             &receipt.event.heritage.state,
             receipt.delta(),
