@@ -1,8 +1,4 @@
-
-use std::{
-    error::Error,
-    io::{Error as IoError, ErrorKind},
-};
+use std::io::{Error as IoError, ErrorKind};
 
 use qp_hd::{
     qp44::Flow,
@@ -13,11 +9,7 @@ use qtm_graph::graph::scale::Scale;
 
 use bit_miner::{
     bitcoinevent_block::BitcoinEventBlock,
-    miner::Miner,
-    observestream::{
-        MempoolSpaceStream,
-        MempoolStreamMode,
-    },
+    observestream::MempoolStreamMode,
     settlement::SettlementError,
     BitcoinObservationPipeline,
     RenderState,
@@ -60,16 +52,16 @@ async fn main() -> Result<(), SettlementError> {
     let args = std::env::args().collect::<Vec<_>>();
 
     let activation = args
-    .get(1)
-    .ok_or_else(|| {
-        IoError::new(ErrorKind::InvalidInput, "missing activation")
-    })?
-    .parse::<u64>()
-    .map_err(|error| {
-        SettlementError::Backend(format!(
-            "invalid activation: {error}"
-        ))
-    })?;
+        .get(1)
+        .ok_or_else(|| {
+            IoError::new(ErrorKind::InvalidInput, "missing activation")
+        })?
+        .parse::<u64>()
+        .map_err(|error| {
+            SettlementError::Backend(format!(
+                "invalid activation: {error}"
+            ))
+        })?;
 
     let substrate = args
         .get(2)
@@ -119,7 +111,6 @@ async fn main() -> Result<(), SettlementError> {
 
     let sender_heritage = match transaction.constant {
         PersistedEvent::Exile(event) => event.heritage,
-
         _ => {
             return Err(IoError::new(
                 ErrorKind::InvalidData,
@@ -129,7 +120,6 @@ async fn main() -> Result<(), SettlementError> {
         }
     };
 
-    // RenderState owns the initial Direction for this event block.
     let mut window = RenderState::window(substrate.clone());
 
     window.frames(sender_heritage, Scale::Global);
@@ -146,7 +136,6 @@ async fn main() -> Result<(), SettlementError> {
         blockchain,
     )?;
 
-    // One event-block-owned connection can subscribe to multiple modes.
     let stream_modes = [
         MempoolStreamMode::TransactionIds,
         MempoolStreamMode::FullTransactions,
@@ -167,8 +156,6 @@ async fn main() -> Result<(), SettlementError> {
         hex::encode(event_block.blockchain_commitment()),
     );
 
-    // The EventBlock owns all external stream clients and connection
-    // lifecycles. No WebSocket client is created or retained by main.
     println!(
         "bitcoin_event_block=starting_stream substrate={} activation={} network={} modes={}",
         substrate,
@@ -204,7 +191,6 @@ async fn main() -> Result<(), SettlementError> {
                     return Ok(());
                 }
 
-                // Preserve and propagate the original settlement error.
                 return Err(error.into());
             }
         }
