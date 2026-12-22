@@ -1,9 +1,12 @@
 use std::io;
 
+use bitcoin::Transaction;
+
 use qtm_graph::graph::{
     frame::{Depth, Direction},
     scale::Scale,
 };
+
 use quantom_value::{Heritage, QuantPerm, Retain};
 
 use qp_hd::{PersistedEvent, QuantumTransaction};
@@ -23,6 +26,13 @@ pub struct Miner {
     pub broadcaster: Broadcaster,
     pub transaction: Option<QuantumTransaction>,
     pub mempool: BitcoinMempool,
+
+    /// Receives finalized Bitcoin transactions from BitcoinMempool.
+    ///
+    /// The receiver is owned by Miner and can be transferred once
+    /// to the downstream observation stream.
+    bitcoin_inbound_receiver:
+        Option<tokio::sync::mpsc::UnboundedReceiver<Transaction>>,
 }
 
 fn not_found(message: String) -> io::Error {
@@ -30,18 +40,33 @@ fn not_found(message: String) -> io::Error {
 }
 
 impl Miner {
+    /// Initialize the miner and its Bitcoin inbound channel.
+    ///
+    /// Miner owns the receiver.
+    /// BitcoinMempool owns a clone of the sender.
     #[inline(always)]
     pub fn new(clip: ActiveClip) -> Self {
         println!(
             "⚡ Miner online substrate={} activation={}",
-            clip.substrate, clip.activation,
+            clip.substrate,
+            clip.activation,
+        );
+
+        let (bitcoin_inbound_sender, bitcoin_inbound_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Transaction>();
+
+        let mempool = BitcoinMempool::new(
+            bitcoin_inbound_sender,
         );
 
         Self {
             clips: vec![clip],
             broadcaster: Broadcaster::init(),
             transaction: None,
-            mempool: BitcoinMempool::default(),
+            mempool,
+            bitcoin_inbound_receiver: Some(
+                bitcoin_inbound_receiver,
+            ),
         }
     }
 
@@ -50,16 +75,37 @@ impl Miner {
         &self.clips
     }
 
-    /// Transfers ownership of the inbound TCP packet receiver.
+    /// Transfers ownership of the inbound TCP WirePacket receiver.
+    ///
+    /// This receiver can only be taken once.
     #[inline]
     pub fn take_inbound(
         &mut self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<WirePacket>> {
+    ) -> Option<
+        tokio::sync::mpsc::UnboundedReceiver<WirePacket>
+    > {
         self.broadcaster.take_inbound()
     }
 
+    /// Transfers ownership of the finalized Bitcoin transaction receiver.
+    ///
+    /// This is independent of the WirePacket receiver.
+    ///
+    /// The receiver can only be taken once.
+    #[inline]
+    pub fn take_bitcoin_inbound(
+        &mut self,
+    ) -> Option<
+        tokio::sync::mpsc::UnboundedReceiver<Transaction>
+    > {
+        self.bitcoin_inbound_receiver.take()
+    }
+
     #[inline(always)]
-    pub fn clip(&self, substrate: &str) -> Option<&ActiveClip> {
+    pub fn clip(
+        &self,
+        substrate: &str,
+    ) -> Option<&ActiveClip> {
         self.clips
             .iter()
             .find(|clip| clip.substrate == substrate)
@@ -83,7 +129,10 @@ impl Miner {
     }
 
     #[inline(always)]
-    pub fn direction(heritage: Heritage, scale: Scale) -> Direction {
+    pub fn direction(
+        heritage: Heritage,
+        scale: Scale,
+    ) -> Direction {
         Direction::new(heritage, scale)
     }
 
@@ -93,7 +142,10 @@ impl Miner {
     /// those occurrences against the manifold and returns the resulting
     /// Retain value.
     #[inline(always)]
-    pub fn deep(manifold: &QuantPerm, depth: &Depth) -> Retain {
+    pub fn deep(
+        manifold: &QuantPerm,
+        depth: &Depth,
+    ) -> Retain {
         Direction::realize_depth(manifold, depth)
     }
 
@@ -104,7 +156,9 @@ impl Miner {
 
     /// Transfers ownership of the pending QuantumTransaction.
     #[inline(always)]
-    pub fn take_transaction(&mut self) -> Option<QuantumTransaction> {
+    pub fn take_transaction(
+        &mut self,
+    ) -> Option<QuantumTransaction> {
         self.transaction.take()
     }
 
@@ -117,18 +171,24 @@ impl Miner {
 
     /// Creates and retains the initial transaction for an active clip.
     ///
-    /// The submission root must be an Exile event. Invalid transactions
-    /// are rejected before they are stored in the miner.
+    /// The submission root must be an Exile event.
+    /// Miner::submit() does not notify the Bitcoin inbound channel.
+    ///
+    /// Finalized Bitcoin notification happens independently when
+    /// BitcoinMempool::insert() receives the finalized transaction.
     pub fn submit(
         &mut self,
         substrate: &str,
         activation: u64,
     ) -> Result<&PersistedEvent, io::Error> {
         self.clip(substrate).ok_or_else(|| {
-            not_found(format!("active clip not found: {substrate}"))
+            not_found(format!(
+                "active clip not found: {substrate}"
+            ))
         })?;
 
-        let transaction = QuantumTransaction::send(substrate, activation);
+        let transaction =
+            QuantumTransaction::send(substrate, activation);
 
         if !matches!(
             &transaction.constant,
@@ -142,10 +202,12 @@ impl Miner {
 
         self.transaction = Some(transaction);
 
-        Ok(&self
-            .transaction
-            .as_ref()
-            .expect("validated transaction initialized")
-            .constant)
+        Ok(
+            &self
+                .transaction
+                .as_ref()
+                .expect("validated transaction initialized")
+                .constant,
+        )
     }
 }
