@@ -290,46 +290,47 @@ impl BitcoinCoreTemplateStream {
         }
     }
 
-    fn collect_template(
-        &mut self,
-    ) -> ObservationResult<()> {
-        let state = self.client.current_state();
+    
+fn collect_template(
+    &mut self,
+) -> ObservationResult<()> {
+    let state = self.client.current_state();
 
-        if state.revision == self.revision {
-            return Ok(());
-        }
-
-        let template = state.template.as_ref();
-
-        for entry in &template.transactions {
-            let transaction = entry.transaction().clone();
-            let txid = transaction.compute_txid();
-
-            if !self.seen.insert(txid) {
-                continue;
-            }
-
-            self.pending.push_back(
-                BitcoinObservation::Artifact {
-                    transaction,
-                    source: self.source,
-                },
-            );
-        }
-
-        self.revision = state.revision;
-
-        println!(
-            "bitcoin_core_template=observed activation={} candidate_height={} revision={} transactions={} pending={}",
-            self.source.activation,
-            state.candidate_height,
-            state.revision,
-            template.transactions.len(),
-            self.pending.len(),
-        );
-
-        Ok(())
+    if state.revision == self.revision {
+        return Ok(());
     }
+
+    let template = state.template.as_ref();
+
+    for entry in &template.transactions {
+        let transaction = entry.transaction()?;
+        let txid = transaction.compute_txid();
+
+        if !self.seen.insert(txid) {
+            continue;
+        }
+
+        self.pending.push_back(
+            BitcoinObservation::Artifact {
+                transaction,
+                source: self.source,
+            },
+        );
+    }
+
+    self.revision = state.revision;
+
+    println!(
+        "bitcoin_core_template=observed activation={} candidate_height={} revision={} transactions={} pending={}",
+        self.source.activation,
+        state.candidate_height,
+        state.revision,
+        template.transactions.len(),
+        self.pending.len(),
+    );
+
+    Ok(())
+ }
 }
 
 pub struct MempoolSpaceStream {
