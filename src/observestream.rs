@@ -35,7 +35,11 @@ use qp_hd::{
 };
 
 use crate::{
-    bitcoinclient::BitcoinCoreClient,
+    bitcoinclient::{
+        BitcoinClientIdentity,
+        BitcoinCoreClient,
+        BitcoinMiningState,
+    },
     broadcast::{FinalizedSettlement, WirePacket},
     observebitcointransaction::ObservedBitcoinTransaction,
     settlement::{ConfirmationReport, SettlementError},
@@ -45,7 +49,8 @@ use crate::{
 };
 
 pub type Blockchain = CoinType;
-pub type ObservationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub type ObservationResult<T> =
+    Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type PipelineOutcome = Result<
     Option<(
@@ -59,35 +64,124 @@ pub type PipelineOutcome = Result<
     SettlementError,
 >;
 
-const MEMPOOL_SPACE_WS: &str = "wss://mempool.space/api/v1/ws";
-const MEMPOOL_SPACE_API: &str = "https://mempool.space/api";
+const MEMPOOL_SPACE_WS: &str =
+    "wss://mempool.space/api/v1/ws";
+
+const MEMPOOL_SPACE_API: &str =
+    "https://mempool.space/api";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockchainStream {
     Transactions,
 }
 
+/// Identifies the origin of a Bitcoin transaction observation.
+///
+/// The mode is part of the source identity, not the WebSocket
+/// subscription format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BitcoinObservationMode {
+    /// A generic externally configured WebSocket source.
+    WebSocket,
+
+    /// Transactions finalized and notified by the local Miner.
+    Substrate,
+
+    /// Transactions obtained from the EventBlock Bitcoin Core
+    /// getblocktemplate connection.
+    BitcoinCoreTemplate,
+
+    /// Bitfeed transaction source.
+    Bitfeed,
+
+    /// Mempool.space transaction source.
+    MempoolSpace,
+
+    /// Electrum transaction subscription source.
+    Electrum,
+
+    /// Blockstream transaction source.
+    Blockstream,
+}
+
+/// WebSocket subscription format.
+///
+/// This is deliberately separate from BitcoinObservationMode:
+/// a source identifies the provider, while this enum identifies
+/// the subscription requested from that provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MempoolStreamMode {
     TransactionIds,
     FullTransactions,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Activation-scoped observation source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BitcoinObservationSource {
     pub activation: u64,
+    pub mode: BitcoinObservationMode,
 }
 
 impl BitcoinObservationSource {
     #[inline(always)]
-    pub const fn mempool_space(activation: u64) -> Self {
-        Self { activation }
+    pub const fn new(
+        activation: u64,
+        mode: BitcoinObservationMode,
+    ) -> Self {
+        Self {
+            activation,
+            mode,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn mempool_space(
+        activation: u64,
+    ) -> Self {
+        Self::new(
+            activation,
+            BitcoinObservationMode::MempoolSpace,
+        )
+    }
+
+    #[inline(always)]
+    pub const fn bitcoin_core_template(
+        activation: u64,
+    ) -> Self {
+        Self::new(
+            activation,
+            BitcoinObservationMode::BitcoinCoreTemplate,
+        )
+    }
+
+    #[inline(always)]
+    pub const fn substrate(
+        activation: u64,
+    ) -> Self {
+        Self::new(
+            activation,
+            BitcoinObservationMode::Substrate,
+        )
     }
 }
 
+/// An observed transaction is not automatically a finalized
+/// inbound mempool transaction.
+///
+/// Artifact observations must pass through settlement.
+/// Finalized transactions are notifications emitted after
+/// successful insertion into BitcoinMempool.
 #[derive(Clone, Debug)]
 pub enum BitcoinObservation {
-    Transaction(Transaction),
+    Artifact {
+        transaction: Transaction,
+        source: BitcoinObservationSource,
+    },
+
+    Finalized {
+        transaction: Transaction,
+        source: BitcoinObservationSource,
+    },
 }
 
 impl BitcoinObservation {
@@ -100,23 +194,229 @@ impl BitcoinObservation {
     pub const fn blockchain(&self) -> Blockchain {
         Blockchain::Bitcoin
     }
+
+    #[inline(always)]
+    pub const fn source(
+        &self,
+    ) -> BitcoinObservationSource {
+        match self {
+            Self::Artifact { source, .. } => *source,
+            Self::Finalized { source, .. } => *source,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_finalized(&self) -> bool {
+        matches!(self, Self::Finalized { .. })
+    }
+
+    #[inline(always)]
+    pub fn transaction(&self) -> &Transaction {
+        match self {
+            Self::Artifact { transaction, .. } => transaction,
+            Self::Finalized { transaction, .. } => transaction,
+        }
+    }
 }
 
+/// EventBlock-scoped Bitcoin Core connection.
+///
+/// This wrapper associates the existing BitcoinCoreClient with
+/// the activation source that owns its template stream.
+pub struct BitcoinCoreTemplateStream {
+    pub source: BitcoinObservationSource,
+    pub client: Arc<BitcoinCoreClient>,
+    state: tokio::sync::watch::Receiver<BitcoinMiningState>,
+    pending: VecDeque<BitcoinObservation>,
+    seen: HashSet<Txid>,
+    revision: u64,
+}
+
+impl BitcoinCoreTemplateStream {
+    pub async fn connect(
+        source: BitcoinObservationSource,
+        identity: BitcoinClientIdentity,
+        rpc_url: impl Into<String>,
+        rpc_user: impl Into<String>,
+        rpc_password: impl Into<String>,
+    ) -> ObservationResult<Self> {
+        if source.mode != BitcoinObservationMode::BitcoinCoreTemplate {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Bitcoin Core template connection requires BitcoinCoreTemplate mode; received {:?}",
+                    source.mode,
+                ),
+            )
+            .into());
+        }
+
+        if identity.activation != source.activation {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Bitcoin Core identity activation mismatch: identity={} source={}",
+                    identity.activation,
+                    source.activation,
+                ),
+            )
+            .into());
+        }
+
+        let client = Arc::new(
+            BitcoinCoreClient::connect(
+                identity,
+                rpc_url,
+                rpc_user,
+                rpc_password,
+            )
+            .await?,
+        );
+
+        let state = client.subscribe();
+        let revision = client.current_state().revision;
+
+        let mut stream = Self {
+            source,
+            client,
+            state,
+            pending: VecDeque::new(),
+            seen: HashSet::new(),
+            revision: u64::MAX,
+        };
+
+        // Queue transactions from the initial template immediately.
+        stream.collect_template()?;
+        stream.revision = revision;
+
+        Ok(stream)
+    }
+
+    #[inline(always)]
+    pub fn client(&self) -> &Arc<BitcoinCoreClient> {
+        &self.client
+    }
+
+    #[inline(always)]
+    pub fn source(&self) -> BitcoinObservationSource {
+        self.source
+    }
+
+    /// Wait for the next transaction artifact from a new template.
+    pub async fn next_observation(
+        &mut self,
+    ) -> ObservationResult<BitcoinObservation> {
+        loop {
+            if let Some(observation) = self.pending.pop_front() {
+                return Ok(observation);
+            }
+
+            self.state.changed().await.map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!(
+                        "Bitcoin Core template subscription closed: {error}"
+                    ),
+                )
+            })?;
+
+            self.collect_template()?;
+        }
+    }
+
+    fn collect_template(
+        &mut self,
+    ) -> ObservationResult<()> {
+        let state = self.client.current_state();
+
+        if state.revision == self.revision {
+            return Ok(());
+        }
+
+        let template = state.template.as_ref();
+
+        for entry in &template.transactions {
+            let transaction = entry.transaction.clone();
+            let txid = transaction.compute_txid();
+
+            if !self.seen.insert(txid) {
+                continue;
+            }
+
+            self.pending.push_back(
+                BitcoinObservation::Artifact {
+                    transaction,
+                    source: self.source,
+                },
+            );
+        }
+
+        self.revision = state.revision;
+
+        println!(
+            "bitcoin_core_template=observed activation={} candidate_height={} revision={} transactions={} pending={}",
+            self.source.activation,
+            state.candidate_height,
+            state.revision,
+            template.transactions.len(),
+            self.pending.len(),
+        );
+
+        Ok(())
+    }
+}
+
+/// Mempool.space WebSocket transaction source.
+///
+/// This connector only produces external transaction artifacts.
+/// It does not insert transactions into the local mempool and does
+/// not persist transactions or publish WirePackets.
 pub struct MempoolSpaceStream {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     client: reqwest::Client,
     source: BitcoinObservationSource,
     mode: MempoolStreamMode,
     pending: VecDeque<BitcoinObservation>,
+    seen: HashSet<Txid>,
     skipped: u64,
 }
 
 impl MempoolSpaceStream {
+    /// Connect using an explicit activation-scoped source.
+    ///
+    /// This connector only accepts MempoolSpace mode. Bitcoin Core
+    /// templates use BitcoinCoreTemplateStream instead.
     pub async fn connect(
-        activation: u64,
+        source: BitcoinObservationSource,
         mode: MempoolStreamMode,
     ) -> ObservationResult<Self> {
-        let (mut socket, _) = connect_async(MEMPOOL_SPACE_WS).await?;
+        if source.activation == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "observation source requires a non-zero activation",
+            )
+            .into());
+        }
+
+        if source.mode != BitcoinObservationMode::MempoolSpace {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Mempool.space connection requires MempoolSpace mode; received {:?}",
+                    source.mode,
+                ),
+            )
+            .into());
+        }
+
+        println!(
+            "mempool_space=connecting activation={} mode={:?}",
+            source.activation,
+            mode,
+        );
+
+        let (mut socket, response) =
+            connect_async(MEMPOOL_SPACE_WS).await?;
 
         let subscription = match mode {
             MempoolStreamMode::TransactionIds => {
@@ -131,28 +431,47 @@ impl MempoolSpaceStream {
             .send(Message::Text(subscription.into()))
             .await?;
 
+        println!(
+            "mempool_space=connected activation={} status={}",
+            source.activation,
+            response.status(),
+        );
+
+        println!(
+            "mempool_space=subscribed activation={} mode={:?}",
+            source.activation,
+            mode,
+        );
+
         Ok(Self {
             socket,
             client: reqwest::Client::new(),
-            source: BitcoinObservationSource::mempool_space(activation),
+            source,
             mode,
             pending: VecDeque::new(),
+            seen: HashSet::new(),
             skipped: 0,
         })
     }
 
     #[inline(always)]
-    pub const fn source(&self) -> BitcoinObservationSource {
+    pub const fn source(
+        &self,
+    ) -> BitcoinObservationSource {
         self.source
     }
 
     #[inline(always)]
-    pub const fn mode(&self) -> MempoolStreamMode {
+    pub const fn mode(
+        &self,
+    ) -> MempoolStreamMode {
         self.mode
     }
 
     #[inline(always)]
-    pub const fn skipped(&self) -> u64 {
+    pub const fn skipped(
+        &self,
+    ) -> u64 {
         self.skipped
     }
 
