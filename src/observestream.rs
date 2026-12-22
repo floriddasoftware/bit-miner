@@ -32,6 +32,7 @@ use qp_hd::{
     },
     pathsregistry::CoinType,
     qp44::Flow,
+    PersistedEvent,
 };
 
 
