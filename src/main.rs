@@ -171,7 +171,10 @@ async fn main() -> Result<(), SettlementError> {
                 flow,
                 &stream_modes,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                SettlementError::Backend(error.to_string())
+            })?;
 
         match outcome {
             Ok(Some(_)) | Ok(None) => {}
@@ -191,7 +194,7 @@ async fn main() -> Result<(), SettlementError> {
                     return Ok(());
                 }
 
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
