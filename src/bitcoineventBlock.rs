@@ -3,11 +3,10 @@ use std::{
     convert::TryFrom,
     error::Error,
     io,
+    sync::Arc,
     time::Duration,
 };
 
-use futures_util::future::select_all;
-use qp_hd::PersistedEvent;
 use bitcoin::{
     block::{Header as BlockHeader, Version},
     hashes::{sha256, sha256d, Hash},
@@ -15,28 +14,31 @@ use bitcoin::{
     psbt::Psbt,
     BlockHash, OutPoint, ScriptBuf, TxMerkleNode, Txid,
 };
-
-use qtm_graph::graph::{
-    frame::Direction,
-    scale::Scale,
-};
-
-use quantom_value::{Heritage, QuantPerm};
-
+use futures_util::future::select_all;
 use qp_hd::{
     commands::{load_budget, load_outputs, load_psbt},
     protocolvalue::Qtm,
     qp44::Flow,
+    PersistedEvent,
 };
+use qtm_graph::graph::{
+    frame::Direction,
+    scale::Scale,
+};
+use quantom_value::{Heritage, QuantPerm};
+use tokio::sync::Mutex;
 
 use crate::{
+    bit_block,
+    bitcoin_observation_pipeline::{
+        BitcoinObservationPipeline,
+        CapturedFlow,
+    },
     bitcoinclient::{
         BitcoinClientIdentity,
         BitcoinCoreClient,
     },
     bitcoinpayload::{BitcoinMempoolEntry, BitcoinPayload},
-    bit_block,
-    bitcoin_observation_pipeline::BitcoinObservationPipeline,
     broadcast::WirePacket,
     observestream::{
         BitcoinObservation,
@@ -48,8 +50,6 @@ use crate::{
     },
     RenderState,
 };
-
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcoinHistoryEntry {
@@ -163,8 +163,6 @@ fn bitcoin_merkle_proof(
     Ok((level[0], proof))
 }
 
-
-
 pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
@@ -175,6 +173,144 @@ pub struct BitcoinEventBlock {
     inbound_packets: HashMap<OutPoint, WirePacket>,
 
     streams: Vec<MempoolSpaceStream>,
+}
+
+/// In-process runtime for one Bitcoin EventBlock.
+///
+/// The EventBlock is initialized once and remains publicly accessible
+/// via `event_block` while this runtime processes observations.
+pub struct BitcoinEventBlockRuntime {
+    pub event_block: Arc<Mutex<BitcoinEventBlock>>,
+    substrate: String,
+    flow: CapturedFlow,
+    stream_modes: Vec<MempoolStreamMode>,
+}
+
+impl BitcoinEventBlockRuntime {
+    /// Initialize the pipeline and its EventBlock.
+    pub fn initialize(
+        activation: u64,
+        substrate: String,
+        network: String,
+        flow: Flow,
+    ) -> ObservationResult<Self> {
+        let _ = rustls::crypto::ring::default_provider()
+            .install_default();
+
+        let captured_flow =
+            BitcoinObservationPipeline::capture_flow(flow);
+
+        let mut pipeline = BitcoinObservationPipeline::new(
+            activation,
+            &substrate,
+            &network,
+        )?;
+
+        pipeline
+            .miner_mut()
+            .submit(&substrate, activation)?;
+
+        let transaction = pipeline
+            .miner_mut()
+            .take_transaction()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "miner did not retain its initial QuantumTransaction",
+                )
+            })?;
+
+        let sender_heritage = match transaction.constant {
+            PersistedEvent::Exile(event) => event.heritage,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "initial miner constant is not a pre-receive Exile event",
+                )
+                .into());
+            }
+        };
+
+        let mut window = RenderState::window(substrate.clone());
+        window.frames(sender_heritage, Scale::Global);
+
+        let blockchain = window.direction.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RenderState did not initialize its blockchain direction",
+            )
+        })?;
+
+        let event_block = BitcoinEventBlock::new(
+            pipeline,
+            blockchain,
+        )?;
+
+        Ok(Self {
+            event_block: Arc::new(Mutex::new(event_block)),
+            substrate,
+            flow: captured_flow,
+            stream_modes: vec![
+                MempoolStreamMode::TransactionIds,
+                MempoolStreamMode::FullTransactions,
+            ],
+        })
+    }
+
+    /// Run observations against the exact EventBlock exposed above.
+    pub async fn run(self) -> ObservationResult<()> {
+        loop {
+            let outcome = {
+                let mut event_block =
+                    self.event_block.lock().await;
+
+                event_block
+                    .stream(
+                        &self.substrate,
+                        self.flow.into_flow(),
+                        &self.stream_modes,
+                    )
+                    .await?
+            };
+
+            match outcome {
+                Ok(Some(_)) | Ok(None) => {}
+
+                Err(error) => {
+                    let message = error.to_string();
+
+                    if message.starts_with(
+                        "submission budget exhausted:",
+                    ) {
+                        let (activation, network) = {
+                            let guard =
+                                self.event_block.lock().await;
+
+                            (
+                                guard.pipeline.activation(),
+                                guard
+                                    .pipeline
+                                    .network()
+                                    .to_owned(),
+                            )
+                        };
+
+                        println!(
+                            "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
+                            self.substrate,
+                            activation,
+                            network,
+                            message,
+                        );
+
+                        return Ok(());
+                    }
+
+                    return Err(Box::new(error));
+                }
+            }
+        }
+    }
 }
 
 impl BitcoinEventBlock {
@@ -203,12 +339,9 @@ impl BitcoinEventBlock {
         })
     }
 
-
-
     /// Establish and retain this EventBlock's Bitcoin Core connection.
     /// The identity is supplied by the caller so substrate, activation,
     /// network and flow are not inferred or hardcoded here.
-
     pub async fn connect_bitcoin_core(
         &mut self,
         identity: BitcoinClientIdentity,
@@ -216,7 +349,6 @@ impl BitcoinEventBlock {
         rpc_user: impl Into<String>,
         rpc_password: impl Into<String>,
     ) -> io::Result<()> {
-
         if self.bitcoin_client.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -231,31 +363,19 @@ impl BitcoinEventBlock {
                     "Bitcoin Core activation mismatch: identity={} EventBlock={}",
                     identity.activation,
                     self.pipeline.activation(),
-
                 ),
-
             ));
-
         }
 
         if identity.network != self.pipeline.network() {
-
             return Err(io::Error::new(
-
                 io::ErrorKind::InvalidInput,
-
                 format!(
-
                     "Bitcoin Core network mismatch: identity={} EventBlock={}",
-
                     identity.network,
-
                     self.pipeline.network(),
-
                 ),
-
             ));
-
         }
 
         if self.pipeline.miner().clip(&identity.substrate).is_none() {
@@ -269,13 +389,11 @@ impl BitcoinEventBlock {
         }
 
         let client = BitcoinCoreClient::connect(
-
             identity.clone(),
             rpc_url,
             rpc_user,
             rpc_password,
         )
-
         .await
         .map_err(|error| {
             io::Error::new(
@@ -306,9 +424,8 @@ impl BitcoinEventBlock {
         self.bitcoin_client = Some(client);
         Ok(())
     }
-    
-    
-        /// Connect and retain one Mempool.space subscription.
+
+    /// Connect and retain one Mempool.space subscription.
     ///
     /// Each subscription belongs to this EventBlock. Duplicate
     /// subscription modes are not opened again.
@@ -382,140 +499,6 @@ impl BitcoinEventBlock {
     ) -> &[MempoolSpaceStream] {
         &self.streams
     }
-    
-    
-    
-    /// Runs the Bit-miner runtime in-process.
-    ///
-    /// This is the library equivalent of the binary entry point.
-    /// Pipeline initialization, blockchain direction, observation,
-    /// and settlement are owned by BitcoinEventBlock.
-    pub async fn run_bitcoin_runtime(
-        activation: u64,
-        substrate: String,
-        network: String,
-        flow: Flow,
-    ) -> ObservationResult<()> {
-        let _ = rustls::crypto::ring::default_provider()
-            .install_default();
-
-        let flow_label = match &flow {
-            Flow::Receive => "receive".to_owned(),
-            Flow::Change(delta) => format!("change:{delta}"),
-        };
-
-        let captured_flow =
-            BitcoinObservationPipeline::capture_flow(flow);
-
-        let mut pipeline = BitcoinObservationPipeline::new(
-            activation,
-            &substrate,
-            &network,
-        )?;
-
-        pipeline
-            .miner_mut()
-            .submit(&substrate, activation)?;
-
-        let transaction = pipeline
-            .miner_mut()
-            .take_transaction()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "miner did not retain its initial QuantumTransaction",
-                )
-            })?;
-
-        let sender_heritage = match transaction.constant {
-            PersistedEvent::Exile(event) => event.heritage,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "initial miner constant is not a pre-receive Exile event",
-                )
-                .into());
-            }
-        };
-
-        let mut window = RenderState::window(substrate.clone());
-
-        window.frames(sender_heritage, Scale::Global);
-
-        let blockchain = window.direction.take().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "RenderState did not initialize its blockchain direction",
-            )
-        })?;
-
-        let mut event_block = Self::new(
-            pipeline,
-            blockchain,
-        )?;
-
-        let stream_modes = [
-            MempoolStreamMode::TransactionIds,
-            MempoolStreamMode::FullTransactions,
-        ];
-
-        println!(
-            "bitcoin_runtime=initialized substrate={} activation={} network={} flow={}",
-            substrate,
-            activation,
-            network,
-            flow_label,
-        );
-
-        println!(
-            "bitcoin_event_block=initialized height={} coordinate={} commitment={}",
-            event_block.blockchain_height(),
-            hex::encode(event_block.blockchain_coordinate()),
-            hex::encode(event_block.blockchain_commitment()),
-        );
-
-        println!(
-            "bitcoin_event_block=starting_stream substrate={} activation={} network={} modes={}",
-            substrate,
-            activation,
-            network,
-            stream_modes.len(),
-        );
-
-        loop {
-            let outcome = event_block
-                .stream(
-                    &window.substrate,
-                    captured_flow.into_flow(),
-                    &stream_modes,
-                )
-                .await?;
-
-            match outcome {
-                Ok(Some(_)) | Ok(None) => {}
-
-                Err(error) => {
-                    let message = error.to_string();
-
-                    if message.starts_with(
-                        "submission budget exhausted:",
-                    ) {
-                        println!(
-                            "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
-                            window.substrate,
-                            activation,
-                            network,
-                            message,
-                        );
-
-                        return Ok(());
-                    }
-
-                    return Err(Box::new(error));
-                }
-            }
-        }
-    }
 
     /// Run the EventBlock-owned Mempool.space observation streams.
     ///
@@ -529,7 +512,7 @@ impl BitcoinEventBlock {
     pub async fn stream(
         &mut self,
         substrate: &str,
-        flow: qp_hd::qp44::Flow,
+        flow: Flow,
         modes: &[MempoolStreamMode],
     ) -> ObservationResult<PipelineOutcome> {
         if modes.is_empty() {
@@ -592,8 +575,6 @@ impl BitcoinEventBlock {
 
         Ok(outcome)
     }
-    
-
 
     #[inline(always)]
     pub fn blockchain(&self) -> &Direction {
@@ -622,65 +603,58 @@ impl BitcoinEventBlock {
     pub fn blockchain_coordinate(&self) -> [u8; 32] {
         Qtm::derive_coordinate(self.blockchain_state())
     }
-    
-    
-#[inline(always)]
-pub fn blockchain_commitment(&self) -> [u8; 32] {
-    Qtm::economy(&self.blockchain.event.heritage).commitment
-}
 
-    
-    
-    
-#[inline(always)]
-pub fn previous_eventblock_activation(&self) -> u64 {
-    let transaction = self
-    .pipeline
-    .miner()
-    .transaction
-    .as_ref()
-    .expect("miner transaction not initialized");
-    
-    match &transaction.constant {
-        qp_hd::PersistedEvent::Exile(event) => {
-            event.heritage.state.activations()
-        }
-        qp_hd::PersistedEvent::Transit(_) => {
-            unreachable!("miner transaction constant must be Exile")
+    #[inline(always)]
+    pub fn blockchain_commitment(&self) -> [u8; 32] {
+        Qtm::economy(&self.blockchain.event.heritage).commitment
+    }
+
+    #[inline(always)]
+    pub fn previous_eventblock_activation(&self) -> u64 {
+        let transaction = self
+            .pipeline
+            .miner()
+            .transaction
+            .as_ref()
+            .expect("miner transaction not initialized");
+
+        match &transaction.constant {
+            PersistedEvent::Exile(event) => {
+                event.heritage.state.activations()
+            }
+            PersistedEvent::Transit(_) => {
+                unreachable!("miner transaction constant must be Exile")
+            }
         }
     }
-}
 
+    #[inline(always)]
+    pub fn previous_eventblock_commitment(&self) -> [u8; 32] {
+        let transaction = self
+            .pipeline
+            .miner()
+            .transaction
+            .as_ref()
+            .expect("miner transaction not initialized");
 
-#[inline(always)]
-pub fn previous_eventblock_commitment(&self) -> [u8; 32] {
-    let transaction = self
-        .pipeline
-        .miner()
-        .transaction
-        .as_ref()
-        .expect("miner transaction not initialized");
-
-    match &transaction.constant {
-        qp_hd::PersistedEvent::Exile(event) => {
-            Qtm::economy(&event.heritage).commitment
-        }
-        qp_hd::PersistedEvent::Transit(_) => {
-            unreachable!("miner transaction constant must be Exile")
+        match &transaction.constant {
+            PersistedEvent::Exile(event) => {
+                Qtm::economy(&event.heritage).commitment
+            }
+            PersistedEvent::Transit(_) => {
+                unreachable!("miner transaction constant must be Exile")
+            }
         }
     }
-}
 
-    
-pub fn blockchain_public_key_hash(
-    &self,
-) -> Result<bitcoin::WPubkeyHash, Box<dyn Error + Send + Sync>> {
-    let (_, public_key_hash) =
-        bit_block::derive_public_key(self.blockchain_coordinate())?;
+    pub fn blockchain_public_key_hash(
+        &self,
+    ) -> Result<bitcoin::WPubkeyHash, Box<dyn Error + Send + Sync>> {
+        let (_, public_key_hash) =
+            bit_block::derive_public_key(self.blockchain_coordinate())?;
 
-    Ok(public_key_hash)
-}
-
+        Ok(public_key_hash)
+    }
 
     pub fn blockchain_script_pubkey(
         &self,
@@ -805,139 +779,138 @@ pub fn blockchain_public_key_hash(
             ),
         )
     }
-    
-    
-/// Merkle root for this EventBlock's indexed Bitcoin submissions.
-///
-/// Submission indices are read in ascending order over the inclusive
-/// persisted budget range 0..=max_events.
-pub fn bitcoin_block_merkle_root(
-    &self,
-    substrate: &str,
-) -> io::Result<TxMerkleNode> {
-    let activation = self.pipeline.activation();
-    let network = self.pipeline.network();
 
-    let budget = load_budget(
-        substrate,
-        activation,
-        network,
-    )?;
+    /// Merkle root for this EventBlock's indexed Bitcoin submissions.
+    ///
+    /// Submission indices are read in ascending order over the inclusive
+    /// persisted budget range 0..=max_events.
+    pub fn bitcoin_block_merkle_root(
+        &self,
+        substrate: &str,
+    ) -> io::Result<TxMerkleNode> {
+        let activation = self.pipeline.activation();
+        let network = self.pipeline.network();
 
-    let mut txids = Vec::new();
-
-    for submission in 0..=budget.max_events {
-        let psbt_bytes = load_psbt(
+        let budget = load_budget(
             substrate,
             activation,
             network,
-            submission,
         )?;
 
-        let psbt = Psbt::deserialize(&psbt_bytes).map_err(
-            |error| {
+        let mut txids = Vec::new();
+
+        for submission in 0..=budget.max_events {
+            let psbt_bytes = load_psbt(
+                substrate,
+                activation,
+                network,
+                submission,
+            )?;
+
+            let psbt = Psbt::deserialize(&psbt_bytes).map_err(
+                |error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "failed to deserialize PSBT for submission {submission}: {error}"
+                        ),
+                    )
+                },
+            )?;
+
+            txids.push(psbt.unsigned_tx.compute_txid());
+        }
+
+        let (root, _) = bitcoin_merkle_proof(&txids, 0)?;
+
+        Ok(TxMerkleNode::from_raw_hash(
+            root.to_raw_hash(),
+        ))
+    }
+
+    /// Construct a new Bitcoin header for this EventBlock.
+    ///
+    /// This is a creation-time operation only. The retained Bitcoin Core
+    /// client's tip is captured as the parent hash and must not be fetched
+    /// again when this EventBlock is retrieved through Electrum.
+    ///
+    /// Timestamp is derived from the Direction's EventMap runtime.
+    /// The Merkle root comes from this EventBlock's indexed submissions.
+    pub fn create_bitcoin_block_header(
+        &self,
+        version: Version,
+        bits: CompactTarget,
+        nonce: u32,
+    ) -> io::Result<BlockHeader> {
+        let bitcoin_client = self
+            .bitcoin_client
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Bitcoin Core client is not connected to this EventBlock",
+                )
+            })?;
+
+        let current_tip = bitcoin_client
+            .refresh_tip()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("failed to fetch Bitcoin Core tip: {error}"),
+                )
+            })?;
+
+        let time = self
+            .blockchain
+            .event
+            .runtime()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "failed to deserialize PSBT for submission {submission}: {error}"
+                        "EventMap runtime precedes UNIX epoch: {error}"
                     ),
                 )
-            },
-        )?;
+            })?
+            .as_secs();
 
-        txids.push(psbt.unsigned_tx.compute_txid());
-    }
-
-    let (root, _) = bitcoin_merkle_proof(&txids, 0)?;
-
-    Ok(TxMerkleNode::from_raw_hash(
-        root.to_raw_hash(),
-    ))
-}
-
-/// Construct a new Bitcoin header for this EventBlock.
-///
-/// This is a creation-time operation only. The retained Bitcoin Core
-/// client's tip is captured as the parent hash and must not be fetched
-/// again when this EventBlock is retrieved through Electrum.
-///
-/// Timestamp is derived from the Direction's EventMap runtime.
-/// The Merkle root comes from this EventBlock's indexed submissions.
-pub fn create_bitcoin_block_header(
-    &self,
-    version: Version,
-    bits: CompactTarget,
-    nonce: u32,
-) -> io::Result<BlockHeader> {
-    let bitcoin_client = self
-        .bitcoin_client
-        .as_ref()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Bitcoin Core client is not connected to this EventBlock",
-            )
-        })?;
-
-    let current_tip = bitcoin_client
-        .refresh_tip()
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to fetch Bitcoin Core tip: {error}"),
-            )
-        })?;
-
-    let time = self
-        .blockchain
-        .event
-        .runtime()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| {
+        let time = u32::try_from(time).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "EventMap runtime precedes UNIX epoch: {error}"
-                ),
-            )
-        })?
-        .as_secs();
-
-    let time = u32::try_from(time).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "EventMap runtime does not fit Bitcoin header timestamp",
-        )
-    })?;
-
-    let substrate = self
-        .pipeline
-        .miner()
-        .clips()
-        .first()
-        .filter(|clip| {
-            clip.activation == self.pipeline.activation()
-        })
-        .map(|clip| clip.substrate.as_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "active miner clip not found for this EventBlock",
+                "EventMap runtime does not fit Bitcoin header timestamp",
             )
         })?;
 
-    let merkle_root =
-        self.bitcoin_block_merkle_root(substrate)?;
+        let substrate = self
+            .pipeline
+            .miner()
+            .clips()
+            .first()
+            .filter(|clip| {
+                clip.activation == self.pipeline.activation()
+            })
+            .map(|clip| clip.substrate.as_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "active miner clip not found for this EventBlock",
+                )
+            })?;
 
-    Ok(BlockHeader {
-        version,
-        prev_blockhash: current_tip.hash,
-        merkle_root,
-        time,
-        bits,
-        nonce,
-    })
-}
+        let merkle_root =
+            self.bitcoin_block_merkle_root(substrate)?;
+
+        Ok(BlockHeader {
+            version,
+            prev_blockhash: current_tip.hash,
+            merkle_root,
+            time,
+            bits,
+            nonce,
+        })
+    }
 
     pub fn blockchain_scripthash_get_balance(
         &self,
@@ -1205,14 +1178,15 @@ pub fn create_bitcoin_block_header(
                     output.script_pubkey.as_bytes() == target_script
                 });
 
-    let spends_script = mempool_entry
+            let spends_script = mempool_entry
                 .payload
                 .inputs
                 .iter()
                 .any(|input| {
-    input.outpoint().is_ok_and(|outpoint| {
-        target_outpoints.contains(&outpoint)})
-    });
+                    input.outpoint().is_ok_and(|outpoint| {
+                        target_outpoints.contains(&outpoint)
+                    })
+                });
             if !receives_script && !spends_script {
                 continue;
             }
@@ -1343,210 +1317,207 @@ pub fn create_bitcoin_block_header(
 
         Ok(unspent)
     }
-    
-    
 
-/// Electrum:
-/// blockchain.transaction.broadcast(raw_tx)
-///
-/// The supplied raw transaction is accepted only when every output
-/// is corroborated by the miner's inbound WirePacket stream.
-///
-/// Each inbound packet carries its authoritative OutPoint.
-/// The transaction's txid and output index are used to match it.
-///
-/// The actual relay is performed by the Electrum broadcaster.
-/// Returns the accepted transaction ID.
-pub async fn blockchain_transaction_broadcast(
-    &mut self,
-    raw_tx: &str,
-) -> io::Result<Txid> {
-    if raw_tx.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "raw Bitcoin transaction is empty",
-        ));
-    }
+    /// Electrum:
+    /// blockchain.transaction.broadcast(raw_tx)
+    ///
+    /// The supplied raw transaction is accepted only when every output
+    /// is corroborated by the miner's inbound WirePacket stream.
+    ///
+    /// Each inbound packet carries its authoritative OutPoint.
+    /// The transaction's txid and output index are used to match it.
+    ///
+    /// The actual relay is performed by the Electrum broadcaster.
+    /// Returns the accepted transaction ID.
+    pub async fn blockchain_transaction_broadcast(
+        &mut self,
+        raw_tx: &str,
+    ) -> io::Result<Txid> {
+        if raw_tx.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raw Bitcoin transaction is empty",
+            ));
+        }
 
-    let raw_bytes = hex::decode(raw_tx).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid raw transaction hex: {error}"),
-        )
-    })?;
-
-    let transaction: bitcoin::Transaction =
-        bitcoin::consensus::deserialize(&raw_bytes).map_err(
-            |error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Bitcoin transaction: {error}"),
-                )
-            },
-        )?;
-
-    // Outputs must exist because inbound corroboration is output-based.
-    if transaction.output.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Bitcoin transaction has no outputs to corroborate",
-        ));
-    }
-
-    let txid = transaction.compute_txid();
-
-    // BitcoinEventBlock exclusively owns the taken inbound receiver.
-    // Borrow the receiver and packet cache independently.
-    let Self {
-        inbound: receiver,
-        inbound_packets,
-        ..
-    } = self;
-
-    // Corroborate every transaction output against its inbound OutPoint.
-    for (vout, output) in transaction.output.iter().enumerate() {
-        let vout = u32::try_from(vout).map_err(|_| {
+        let raw_bytes = hex::decode(raw_tx).map_err(|error| {
             io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Bitcoin output index exceeds u32",
+                io::ErrorKind::InvalidInput,
+                format!("invalid raw transaction hex: {error}"),
             )
         })?;
 
-        let outpoint = OutPoint::new(txid, vout);
-
-        // Reuse an already received packet for this OutPoint.
-        let packet = if let Some(packet) =
-            inbound_packets.remove(&outpoint)
-        {
-            packet
-        } else {
-            // Wait for the corresponding authoritative inbound packet.
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                async {
-                    loop {
-                        let packet = receiver.recv().await.ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "miner inbound packet channel disconnected",
-                            )
-                        })?;
-
-                        // Match by the packet's actual OutPoint.
-                        if packet.outpoint == outpoint {
-                            return Ok::<WirePacket, io::Error>(packet);
-                        }
-
-                        // Reject contradictory output metadata for this txid.
-                        if packet.txid() == txid {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "unexpected inbound output index {} for transaction {}",
-                                    packet.vout(),
-                                    txid,
-                                ),
-                            ));
-                        }
-
-                        // Preserve packets belonging to other transactions.
-                        inbound_packets.insert(
-                            packet.outpoint,
-                            packet,
-                        );
-                    }
+        let transaction: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&raw_bytes).map_err(
+                |error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Bitcoin transaction: {error}"),
+                    )
                 },
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "timed out waiting for inbound OutPoint {}:{}",
-                        txid,
-                        vout,
-                    ),
-                )
-            })??
-        };
+            )?;
 
-        // Verify the packet's output against the supplied transaction.
-        Self::verify_broadcast_packet(
-            &packet,
-            output.value.to_sat(),
-            &output.script_pubkey,
-        )?;
-    }
+        // Outputs must exist because inbound corroboration is output-based.
+        if transaction.output.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bitcoin transaction has no outputs to corroborate",
+            ));
+        }
 
-    // Every transaction output has now been corroborated by inbound data.
-    // Relay the original signed transaction through Electrum.
-    let accepted_txid =
-        crate::broadcast::blockchain_transaction_broadcast(raw_tx)
-            .await
-            .map_err(|error| {
+        let txid = transaction.compute_txid();
+
+        // BitcoinEventBlock exclusively owns the taken inbound receiver.
+        // Borrow the receiver and packet cache independently.
+        let Self {
+            inbound: receiver,
+            inbound_packets,
+            ..
+        } = self;
+
+        // Corroborate every transaction output against its inbound OutPoint.
+        for (vout, output) in transaction.output.iter().enumerate() {
+            let vout = u32::try_from(vout).map_err(|_| {
                 io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "Electrum transaction broadcast failed: {error}"
-                    ),
+                    io::ErrorKind::InvalidData,
+                    "Bitcoin output index exceeds u32",
                 )
             })?;
 
-    if accepted_txid != txid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Electrum returned transaction ID {}, expected {}",
-                accepted_txid,
-                txid,
-            ),
-        ));
+            let outpoint = OutPoint::new(txid, vout);
+
+            // Reuse an already received packet for this OutPoint.
+            let packet = if let Some(packet) =
+                inbound_packets.remove(&outpoint)
+            {
+                packet
+            } else {
+                // Wait for the corresponding authoritative inbound packet.
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    async {
+                        loop {
+                            let packet = receiver.recv().await.ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "miner inbound packet channel disconnected",
+                                )
+                            })?;
+
+                            // Match by the packet's actual OutPoint.
+                            if packet.outpoint == outpoint {
+                                return Ok::<WirePacket, io::Error>(packet);
+                            }
+
+                            // Reject contradictory output metadata for this txid.
+                            if packet.txid() == txid {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "unexpected inbound output index {} for transaction {}",
+                                        packet.vout(),
+                                        txid,
+                                    ),
+                                ));
+                            }
+
+                            // Preserve packets belonging to other transactions.
+                            inbound_packets.insert(
+                                packet.outpoint,
+                                packet,
+                            );
+                        }
+                    },
+                )
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for inbound OutPoint {}:{}",
+                            txid,
+                            vout,
+                        ),
+                    )
+                })??
+            };
+
+            // Verify the packet's output against the supplied transaction.
+            Self::verify_broadcast_packet(
+                &packet,
+                output.value.to_sat(),
+                &output.script_pubkey,
+            )?;
+        }
+
+        // Every transaction output has now been corroborated by inbound data.
+        // Relay the original signed transaction through Electrum.
+        let accepted_txid =
+            crate::broadcast::blockchain_transaction_broadcast(raw_tx)
+                .await
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!(
+                            "Electrum transaction broadcast failed: {error}"
+                        ),
+                    )
+                })?;
+
+        if accepted_txid != txid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Electrum returned transaction ID {}, expected {}",
+                    accepted_txid,
+                    txid,
+                ),
+            ));
+        }
+
+        println!(
+            "electrum_index=broadcast_accepted txid={} outputs={}",
+            txid,
+            transaction.output.len(),
+        );
+
+        Ok(txid)
     }
 
-    println!(
-        "electrum_index=broadcast_accepted txid={} outputs={}",
-        txid,
-        transaction.output.len(),
-    );
+    /// Verifies that an inbound miner packet describes the exact
+    /// corresponding output in the signed transaction.
+    #[inline]
+    fn verify_broadcast_packet(
+        packet: &WirePacket,
+        expected_value: u64,
+        expected_script: &ScriptBuf,
+    ) -> io::Result<()> {
+        if packet.value != expected_value {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inbound output value mismatch: txid={} vout={} expected={} received={}",
+                    packet.txid(),
+                    packet.vout(),
+                    expected_value,
+                    packet.value,
+                ),
+            ));
+        }
 
-    Ok(txid)
-}
+        if packet.script_pubkey != *expected_script {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "inbound output script mismatch: txid={} vout={}",
+                    packet.txid(),
+                    packet.vout(),
+                ),
+            ));
+        }
 
-/// Verifies that an inbound miner packet describes the exact
-/// corresponding output in the signed transaction.
-#[inline]
-fn verify_broadcast_packet(
-    packet: &WirePacket,
-    expected_value: u64,
-    expected_script: &ScriptBuf,
-) -> io::Result<()> {
-    if packet.value != expected_value {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "inbound output value mismatch: txid={} vout={} expected={} received={}",
-                packet.txid(),
-                packet.vout(),
-                expected_value,
-                packet.value,
-            ),
-        ));
+        Ok(())
     }
-
-    if packet.script_pubkey != *expected_script {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "inbound output script mismatch: txid={} vout={}",
-                packet.txid(),
-                packet.vout(),
-            ),
-        ));
-    }
-
-    Ok(())
-}
-
 
     #[inline(always)]
     pub fn pipeline(&self) -> &BitcoinObservationPipeline {
