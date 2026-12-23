@@ -3,7 +3,7 @@ use std::io::{Error as IoError, ErrorKind};
 use qp_hd::qp44::Flow;
 
 use bit_miner::{
-    bitcoinevent_block::BitcoinEventBlock,
+    bitcoinevent_block::BitcoinEventBlockRuntime,
     observestream::ObservationResult,
 };
 
@@ -71,11 +71,12 @@ async fn main() -> ObservationResult<()> {
 
     let flow = parse_flow(flow_argument)?;
 
-    BitcoinEventBlock::run_bitcoin_runtime(
+    let runtime = BitcoinEventBlockRuntime::initialize(
         activation,
         substrate,
         network,
         flow,
-    )
-    .await
+    )?;
+
+    runtime.run().await
 }
