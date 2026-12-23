@@ -2,11 +2,14 @@ use std::{
     collections::{HashMap, HashSet},
     convert::TryFrom,
     error::Error,
-    io,
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
+use qp_hd::commands::bit_log_path;
 use bitcoin::{
     block::{Header as BlockHeader, Version},
     hashes::{sha256, sha256d, Hash},
@@ -16,7 +19,12 @@ use bitcoin::{
 };
 use futures_util::future::select_all;
 use qp_hd::{
-    commands::{load_budget, load_outputs, load_psbt},
+    commands::{
+        bit_log_path,
+        load_budget,
+        load_outputs,
+        load_psbt,
+    },
     protocolvalue::Qtm,
     qp44::Flow,
     PersistedEvent,
@@ -177,17 +185,28 @@ pub struct BitcoinEventBlock {
 
 /// In-process runtime for one Bitcoin EventBlock.
 ///
-/// The EventBlock is initialized once and remains publicly accessible
-/// via `event_block` while this runtime processes observations.
+/// Each runtime owns an independent log file for its substrate,
+/// activation, network, and flow.
 pub struct BitcoinEventBlockRuntime {
     pub event_block: Arc<Mutex<BitcoinEventBlock>>,
     substrate: String,
     flow: CapturedFlow,
     stream_modes: Vec<MempoolStreamMode>,
+    log_file: File,
 }
 
 impl BitcoinEventBlockRuntime {
-    /// Initialize the pipeline and its EventBlock.
+    /// Append a runtime message to this runtime's log.
+    fn log_line(&mut self, message: impl AsRef<str>) {
+        let message = message.as_ref();
+
+        println!("{message}");
+
+        let _ = writeln!(self.log_file, "{message}");
+        let _ = self.log_file.flush();
+    }
+
+    /// Initialize the pipeline, EventBlock, and flow-specific log.
     pub fn initialize(
         activation: u64,
         substrate: String,
@@ -199,6 +218,39 @@ impl BitcoinEventBlockRuntime {
 
         let captured_flow =
             BitcoinObservationPipeline::capture_flow(flow);
+
+        // Resolve and initialize this runtime's distinct log path.
+        let log_path = bit_log_path(
+            &substrate,
+            activation,
+            &network,
+            &flow,
+        )?;
+
+        let mut log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+
+        writeln!(
+            log_file,
+            "bitcoin_runtime=initialized substrate={} activation={} network={} flow={:?}",
+            substrate,
+            activation,
+            network,
+            flow,
+        )?;
+
+        log_file.flush()?;
+
+        println!(
+            "bitcoin_runtime=initialized substrate={} activation={} network={} flow={:?} log={}",
+            substrate,
+            activation,
+            network,
+            flow,
+            log_path.display(),
+        );
 
         let mut pipeline = BitcoinObservationPipeline::new(
             activation,
@@ -254,13 +306,14 @@ impl BitcoinEventBlockRuntime {
                 MempoolStreamMode::TransactionIds,
                 MempoolStreamMode::FullTransactions,
             ],
+            log_file,
         })
     }
 
     /// Run observations against the exact EventBlock exposed above.
-    pub async fn run(self) -> ObservationResult<()> {
+    pub async fn run(mut self) -> ObservationResult<()> {
         loop {
-            let outcome = {
+            let stream_result = {
                 let mut event_block =
                     self.event_block.lock().await;
 
@@ -270,11 +323,34 @@ impl BitcoinEventBlockRuntime {
                         self.flow.into_flow(),
                         &self.stream_modes,
                     )
-                    .await?
+                    .await
+            };
+
+            // Handle the outer observation error separately so it is
+            // recorded before the runtime exits.
+            let outcome = match stream_result {
+                Ok(outcome) => outcome,
+
+                Err(error) => {
+                    self.log_line(format!(
+                        "bitcoin_runtime=error substrate={} error={}",
+                        self.substrate,
+                        error,
+                    ));
+
+                    return Err(error);
+                }
             };
 
             match outcome {
-                Ok(Some(_)) | Ok(None) => {}
+                Ok(Some(_)) => {
+                    self.log_line(format!(
+                        "bitcoin_observation=processed substrate={}",
+                        self.substrate,
+                    ));
+                }
+
+                Ok(None) => {}
 
                 Err(error) => {
                     let message = error.to_string();
@@ -288,23 +364,26 @@ impl BitcoinEventBlockRuntime {
 
                             (
                                 guard.pipeline.activation(),
-                                guard
-                                    .pipeline
-                                    .network()
-                                    .to_owned(),
+                                guard.pipeline.network().to_owned(),
                             )
                         };
 
-                        println!(
+                        self.log_line(format!(
                             "bitcoin_runtime=stopped reason=\"submission budget exhausted\" substrate={} activation={} network={} error={}",
                             self.substrate,
                             activation,
                             network,
                             message,
-                        );
+                        ));
 
                         return Ok(());
                     }
+
+                    self.log_line(format!(
+                        "bitcoin_runtime=error substrate={} error={}",
+                        self.substrate,
+                        message,
+                    ));
 
                     return Err(Box::new(error));
                 }
@@ -338,6 +417,7 @@ impl BitcoinEventBlock {
             streams: Vec::new(),
         })
     }
+}
 
     /// Establish and retain this EventBlock's Bitcoin Core connection.
     /// The identity is supplied by the caller so substrate, activation,
