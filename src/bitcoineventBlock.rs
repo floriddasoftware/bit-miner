@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use qp_hd::commands::bit_log_path;
 use bitcoin::{
     block::{Header as BlockHeader, Version},
     hashes::{sha256, sha256d, Hash},
@@ -417,7 +416,6 @@ impl BitcoinEventBlock {
             streams: Vec::new(),
         })
     }
-}
 
     /// Establish and retain this EventBlock's Bitcoin Core connection.
     /// The identity is supplied by the caller so substrate, activation,
