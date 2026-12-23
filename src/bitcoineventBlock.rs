@@ -4,7 +4,6 @@ use std::{
     error::Error,
     fs::{File, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -14,7 +13,7 @@ use bitcoin::{
     hashes::{sha256, sha256d, Hash},
     pow::CompactTarget,
     psbt::Psbt,
-    BlockHash, OutPoint, ScriptBuf, TxMerkleNode, Txid,
+    OutPoint, ScriptBuf, TxMerkleNode, Txid,
 };
 use futures_util::future::select_all;
 use qp_hd::{
@@ -48,7 +47,6 @@ use crate::{
     bitcoinpayload::{BitcoinMempoolEntry, BitcoinPayload},
     broadcast::WirePacket,
     observestream::{
-        BitcoinObservation,
         BitcoinObservationSource,
         MempoolSpaceStream,
         MempoolStreamMode,
@@ -223,7 +221,7 @@ impl BitcoinEventBlockRuntime {
             &substrate,
             activation,
             &network,
-            &flow,
+            &captured_flow.into_flow(),
         )?;
 
         let mut log_file = OpenOptions::new()
@@ -237,7 +235,7 @@ impl BitcoinEventBlockRuntime {
             substrate,
             activation,
             network,
-            flow,
+            captured_flow,
         )?;
 
         log_file.flush()?;
@@ -247,7 +245,7 @@ impl BitcoinEventBlockRuntime {
             substrate,
             activation,
             network,
-            flow,
+            captured_flow,
             log_path.display(),
         );
 
