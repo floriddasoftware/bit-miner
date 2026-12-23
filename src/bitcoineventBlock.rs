@@ -224,10 +224,43 @@ impl BitcoinEventBlockRuntime {
             &captured_flow.into_flow(),
         )?;
 
+        // Explicitly create the parent directory before opening
+        // the log file. Do not rely on the path helper to do this.
+        let log_parent = log_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Bitcoin runtime log path has no parent directory: {}",
+                    log_path.display(),
+                ),
+            )
+        })?;
+
+        std::fs::create_dir_all(log_parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to create Bitcoin runtime log directory {}: {}",
+                    log_parent.display(),
+                    error,
+                ),
+            )
+        })?;
+
         let mut log_file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&log_path)?;
+            .open(&log_path)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to initialize Bitcoin runtime log {}: {}",
+                        log_path.display(),
+                        error,
+                    ),
+                )
+            })?;
 
         writeln!(
             log_file,
