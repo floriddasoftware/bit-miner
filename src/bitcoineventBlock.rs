@@ -22,6 +22,7 @@ use qp_hd::{
         load_budget,
         load_outputs,
         load_psbt,
+        substrate_root,
     },
     protocolvalue::Qtm,
     qp44::Flow,
@@ -168,6 +169,7 @@ fn bitcoin_merkle_proof(
     Ok((level[0], proof))
 }
 
+
 pub struct BitcoinEventBlock {
     pub pipeline: BitcoinObservationPipeline,
     pub blockchain: Direction,
@@ -213,40 +215,45 @@ impl BitcoinEventBlockRuntime {
         let _ = rustls::crypto::ring::default_provider()
             .install_default();
 
-        let captured_flow =
-            BitcoinObservationPipeline::capture_flow(flow);
+        // Create the events lookup root before bit_log_path()
+        // performs event_path_at_activation() and reads its entries.
+        let events_root = substrate_root()
+            .join(&substrate)
+            .join("events");
 
-        // Resolve and initialize this runtime's distinct log path.
-        let log_path = bit_log_path(
-            &substrate,
-            activation,
-            &network,
-            &captured_flow.into_flow(),
-        )?;
-
-        // Explicitly create the parent directory before opening
-        // the log file. Do not rely on the path helper to do this.
-        let log_parent = log_path.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Bitcoin runtime log path has no parent directory: {}",
-                    log_path.display(),
-                ),
-            )
-        })?;
-
-        std::fs::create_dir_all(log_parent).map_err(|error| {
+        std::fs::create_dir_all(&events_root).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
-                    "failed to create Bitcoin runtime log directory {}: {}",
-                    log_parent.display(),
+                    "failed to initialize substrate events directory {}: {}",
+                    events_root.display(),
                     error,
                 ),
             )
         })?;
 
+        // Use the exact Flow supplied to initialize().
+        // bit_log_path() creates the final log directory and file.
+        let log_path = bit_log_path(
+            &substrate,
+            activation,
+            &network,
+            &flow,
+        )
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to resolve Bitcoin runtime log path for substrate={} activation={} network={}: {}",
+                    substrate,
+                    activation,
+                    network,
+                    error,
+                ),
+            )
+        })?;
+
+        // Open the helper-created file in append mode.
         let mut log_file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -261,6 +268,10 @@ impl BitcoinEventBlockRuntime {
                     ),
                 )
             })?;
+
+        // Capture the original flow only after using it for path lookup.
+        let captured_flow =
+            BitcoinObservationPipeline::capture_flow(flow);
 
         writeln!(
             log_file,
@@ -356,8 +367,6 @@ impl BitcoinEventBlockRuntime {
                     .await
             };
 
-            // Handle the outer observation error separately so it is
-            // recorded before the runtime exits.
             let outcome = match stream_result {
                 Ok(outcome) => outcome,
 
@@ -447,6 +456,7 @@ impl BitcoinEventBlock {
             streams: Vec::new(),
         })
     }
+
 
     /// Establish and retain this EventBlock's Bitcoin Core connection.
     /// The identity is supplied by the caller so substrate, activation,
