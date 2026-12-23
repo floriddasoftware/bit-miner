@@ -17,11 +17,13 @@ pub mod observestream;
 #[path = "bitcoineventBlock.rs"]
 pub mod bitcoinevent_block;
 
-pub use bitcoinevent_block::BitcoinEventBlock;
+pub use bitcoinevent_block::{
+    BitcoinEventBlock,
+    BitcoinEventBlockRuntime,
+};
 
 #[path = "bitcoinclient.rs"]
 pub mod bitcoinclient;
-
 
 #[path = "spend.rs"]
 pub mod spend;
@@ -61,8 +63,8 @@ pub use bitcoin_observation_pipeline::{
     BitcoinObservationPipeline,
     CapturedFlow,
 };
-pub use render::RenderState;
 
+pub use render::RenderState;
 
 pub use bitcoinpayload::{
     BitcoinMempool,
