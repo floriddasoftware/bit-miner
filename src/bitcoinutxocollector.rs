@@ -29,7 +29,7 @@ impl BitcoinUTXOCollector {
         observed: &ObservedBitcoinTransaction,
         authorization_states: &[AuthorizationState],
         _manifold: &QuantPerm,
-    ) -> Result<(Transaction, u128, BitcoinPayload), SettlementError> {
+    ) -> Result<(Transaction, u128, u128, BitcoinPayload), SettlementError> {
         let transaction = &observed.transaction;
 
         if transaction.compute_txid() != observed.txid {
@@ -92,16 +92,36 @@ impl BitcoinUTXOCollector {
             ));
         }
 
-        let total_input_value = inputs.iter().try_fold(
-            0u128,
-            |total, input| {
+        let total_input_value = inputs
+            .iter()
+            .try_fold(0u128, |total, input| {
                 total.checked_add(u128::from(input.persisted.value))
-            },
-        ).ok_or_else(|| {
-            SettlementError::Backend(
-                "aggregate Bitcoin input value overflowed u128".into(),
-            )
-        })?;
+            })
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "aggregate Bitcoin input value overflowed u128".into(),
+                )
+            })?;
+
+        let total_output_value = transaction
+            .output
+            .iter()
+            .try_fold(0u128, |total, output| {
+                total.checked_add(u128::from(output.value.to_sat()))
+            })
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "aggregate Bitcoin output value overflowed u128".into(),
+                )
+            })?;
+
+        let fees = total_input_value
+            .checked_sub(total_output_value)
+            .ok_or_else(|| {
+                SettlementError::Backend(
+                    "Bitcoin transaction outputs exceed its input value".into(),
+                )
+            })?;
 
         let outputs = transaction
             .output
@@ -127,6 +147,7 @@ impl BitcoinUTXOCollector {
         Ok((
             transaction.clone(),
             total_input_value,
+            fees,
             payload,
         ))
     }
