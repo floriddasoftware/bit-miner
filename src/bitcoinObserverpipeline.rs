@@ -1,3 +1,4 @@
+
 use bitcoin::blockdata::script::Builder;
 use reqwest::Client;
 
@@ -147,7 +148,12 @@ impl BitcoinObservationPipeline {
         let collected = if submission == 0 {
             None
         } else {
-            let (_, total_input_value_sat, payload) = self
+            let (
+                _,
+                total_input_value_sat,
+                collector_fee_sat,
+                payload,
+            ) = self
                 .utxo
                 .collect(
                     client,
@@ -157,7 +163,11 @@ impl BitcoinObservationPipeline {
                 )
                 .await?;
 
-            Some((total_input_value_sat, payload))
+            Some((
+                total_input_value_sat,
+                collector_fee_sat,
+                payload,
+            ))
         };
 
         let qtm = Qtm::commit(
@@ -205,17 +215,21 @@ impl BitcoinObservationPipeline {
             )));
         }
 
-        let (total_input_value_sat, payload) =
-            collected.ok_or_else(|| {
-                SettlementError::Backend(
-                    "Bitcoin UTXO collection missing for materialized submission".into(),
-                )
-            })?;
+        let (
+            total_input_value_sat,
+            collector_fee_sat,
+            payload,
+        ) = collected.ok_or_else(|| {
+            SettlementError::Backend(
+                "Bitcoin UTXO collection missing for materialized submission".into(),
+            )
+        })?;
 
         self.advance_materialize(
             substrate,
             payload,
             total_input_value_sat,
+            collector_fee_sat,
             event_receipt,
             observed,
             submission,
@@ -230,7 +244,7 @@ impl BitcoinObservationPipeline {
         authorization_states: &[AuthorizationState],
         manifold: &quantom_value::QuantPerm,
     ) -> Result<
-        (bitcoin::Transaction, u128, BitcoinPayload),
+        (bitcoin::Transaction, u128, u128, BitcoinPayload),
         SettlementError,
     > {
         self.utxo
@@ -248,6 +262,7 @@ impl BitcoinObservationPipeline {
         substrate: &str,
         payload: BitcoinPayload,
         total_input_value_sat: u128,
+        collector_fee_sat: u128,
         event_receipt: EventReceipt,
         observed: ObservedBitcoinTransaction,
         submission: usize,
@@ -305,14 +320,28 @@ impl BitcoinObservationPipeline {
                 ))
             })?;
 
-        let fee_sat = BitcoinPayload::replay_sat(input_value_sat);
+        let replay_fee_sat =
+            u128::from(BitcoinPayload::replay_sat(input_value_sat));
 
-        let output_value_sat = input_value_sat
-            .checked_sub(fee_sat)
+        let total_fee_sat =
+            collector_fee_sat.saturating_add(replay_fee_sat);
+
+        let output_value_sat = total_input_value_sat
+            .checked_sub(total_fee_sat)
             .ok_or_else(|| {
-                SettlementError::Backend(
-                    "materialized Bitcoin output value underflowed".into(),
-                )
+                SettlementError::Backend(format!(
+                    "materialized Bitcoin output value underflowed: input_sat={} collector_fee_sat={} replay_fee_sat={}",
+                    total_input_value_sat,
+                    collector_fee_sat,
+                    replay_fee_sat,
+                ))
+            })?;
+
+        let output_value_sat = u64::try_from(output_value_sat)
+            .map_err(|error| {
+                SettlementError::Backend(format!(
+                    "materialized Bitcoin output value exceeds u64: {error}"
+                ))
             })?;
 
         if output_value_sat == 0 {
@@ -358,10 +387,12 @@ impl BitcoinObservationPipeline {
         )?;
 
         println!(
-            "bitcoin_pipeline=materialized submission={} inputs={} input_sat={} output_sat={} txid={}",
+            "bitcoin_pipeline=materialized submission={} inputs={} input_sat={} collector_fee_sat={} replay_fee_sat={} output_sat={} txid={}",
             submission,
             finalized.transaction.input.len(),
             total_input_value_sat,
+            collector_fee_sat,
+            replay_fee_sat,
             output_value_sat,
             finalized.txid(),
         );
