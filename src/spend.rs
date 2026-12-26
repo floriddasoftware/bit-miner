@@ -476,7 +476,9 @@ pub fn taproot_sighash(
         return Err(SpendSigningError::ValueOutOfRange);
     }
 
-    if base == SIGHASH_SINGLE && input_index >= transaction.output.len() {
+    if base == SIGHASH_SINGLE as u8
+        && input_index >= transaction.output.len()
+    {
         return Err(SpendSigningError::SingleOutputOutOfRange);
     }
 
@@ -513,7 +515,9 @@ pub fn taproot_sighash(
         message.extend_from_slice(&sha256_bytes(&sequences));
     }
 
-    if base != SIGHASH_NONE && base != SIGHASH_SINGLE {
+    if base != SIGHASH_NONE as u8
+        && base != SIGHASH_SINGLE as u8
+    {
         let mut outputs = Vec::new();
 
         for output in &transaction.output {
@@ -542,7 +546,7 @@ pub fn taproot_sighash(
         message.extend_from_slice(&(input_index as u32).to_le_bytes());
     }
 
-    if base == SIGHASH_SINGLE {
+    if base == SIGHASH_SINGLE as u8 {
         let output = &transaction.output[input_index];
         message.extend_from_slice(&sha256_bytes(&serialize(output)));
     }
