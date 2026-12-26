@@ -70,41 +70,39 @@ pub struct BitcoinMempoolEntry {
     pub fee: u64,
 }
 
-/// Internal mempool transaction.
+/// Internal finalized Bitcoin transaction.
 ///
-/// Retains the complete Bitcoin transaction so consumers can inspect
-/// version, locktime, inputs, outputs, witness data and raw serialization.
-///
-/// `fee_mass` is QTM mass, not Bitcoin satoshis.
+/// The commitment associates the Bitcoin transaction with its
+/// originating QTM event. The transaction remains directly accessible.
 #[derive(Clone, Debug)]
 pub struct MempoolEntry {
+    pub commitment: [u8; 32],
     pub transaction: Transaction,
     pub payload: BitcoinPayload,
     pub fee_mass: u128,
 }
 
 impl MempoolEntry {
-    /// Return the complete consensus-serialized transaction.
-    ///
-    /// SegWit witness data is included when present.
     #[inline(always)]
     pub fn raw_transaction_bytes(&self) -> Vec<u8> {
         bitcoin::consensus::serialize(&self.transaction)
     }
 
-    /// Return the transaction ID.
     #[inline(always)]
     pub fn txid(&self) -> Txid {
         self.transaction.compute_txid()
     }
 
-    /// Return the transaction version.
+    #[inline(always)]
+    pub fn commitment(&self) -> &[u8; 32] {
+        &self.commitment
+    }
+
     #[inline(always)]
     pub fn version(&self) -> bitcoin::transaction::Version {
         self.transaction.version
     }
 
-    /// Return the transaction locktime.
     #[inline(always)]
     pub fn lock_time(&self) -> bitcoin::absolute::LockTime {
         self.transaction.lock_time
@@ -120,7 +118,6 @@ impl MempoolEntry {
         self.transaction.output.len()
     }
 
-    /// Return whether any input contains witness data.
     #[inline(always)]
     pub fn has_witness(&self) -> bool {
         self.transaction
@@ -138,6 +135,7 @@ pub enum MempoolInsertError {
         outpoint: OutPoint,
         existing_txid: Txid,
     },
+    InboundChannelClosed,
 }
 
 impl fmt::Display for MempoolInsertError {
@@ -162,23 +160,54 @@ impl fmt::Display for MempoolInsertError {
                 f,
                 "mempool input conflict: {outpoint} is already spent by {existing_txid}"
             ),
+            Self::InboundChannelClosed => {
+                write!(
+                    f,
+                    "miner Bitcoin inbound receiver is disconnected"
+                )
+            }
         }
     }
 }
 
 impl Error for MempoolInsertError {}
 
-#[derive(Clone, Debug, Default)]
+/// Bitcoin mempool owned by Miner.
+///
+/// The sender is cloned from the channel created by Miner::new().
+/// The receiver is exclusively owned by Miner and transferred to
+/// observestream when observation begins.
+#[derive(Clone, Debug)]
 pub struct BitcoinMempool {
     pub transactions: HashMap<Txid, MempoolEntry>,
     pub spent_outpoints: HashMap<OutPoint, Txid>,
+    pub inbound_sender:
+        tokio::sync::mpsc::UnboundedSender<Transaction>,
 }
 
 impl BitcoinMempool {
     #[inline]
+    pub fn new(
+        inbound_sender:
+            tokio::sync::mpsc::UnboundedSender<Transaction>,
+    ) -> Self {
+        Self {
+            transactions: HashMap::new(),
+            spent_outpoints: HashMap::new(),
+            inbound_sender,
+        }
+    }
+
+    /// Insert a finalized Bitcoin transaction and notify Miner.
+    ///
+    /// The QTM commitment is retained alongside the Bitcoin transaction.
+    /// A successful insertion sends the transaction directly to the
+    /// miner-owned inbound receiver.
+    #[inline]
     pub fn insert(
         &mut self,
         transaction: &Transaction,
+        commitment: [u8; 32],
         payload: BitcoinPayload,
         manifold: &QuantPerm,
         delta: u128,
@@ -198,10 +227,10 @@ impl BitcoinMempool {
             return Err(MempoolInsertError::OutputPayloadMismatch);
         }
 
-        // Txid is the sole mempool identity.
+        // Bitcoin txid is the sole mempool identity.
         let txid = transaction.compute_txid();
 
-        // Repeated insertion does not create or replace an entry.
+        // Repeated insertion does not replace or notify again.
         if self.transactions.contains_key(&txid) {
             return Ok(txid);
         }
@@ -212,7 +241,9 @@ impl BitcoinMempool {
                 .outpoint()
                 .map_err(|_| MempoolInsertError::InputPayloadMismatch)?;
 
-            if let Some(existing_txid) = self.spent_outpoints.get(&outpoint) {
+            if let Some(existing_txid) =
+                self.spent_outpoints.get(&outpoint)
+            {
                 return Err(MempoolInsertError::ConflictingInput {
                     outpoint,
                     existing_txid: *existing_txid,
@@ -221,6 +252,12 @@ impl BitcoinMempool {
         }
 
         let fee_mass = payload.fee_mass(manifold, delta);
+
+        // Notify Miner before committing the entry. If its receiver
+        // has been disconnected, do not create a partially inserted entry.
+        self.inbound_sender
+            .send(transaction.clone())
+            .map_err(|_| MempoolInsertError::InboundChannelClosed)?;
 
         for input in &payload.inputs {
             if let Ok(outpoint) = input.outpoint() {
@@ -231,6 +268,7 @@ impl BitcoinMempool {
         self.transactions.insert(
             txid,
             MempoolEntry {
+                commitment,
                 transaction: transaction.clone(),
                 payload,
                 fee_mass,
@@ -243,6 +281,16 @@ impl BitcoinMempool {
     #[inline(always)]
     pub fn get(&self, txid: &Txid) -> Option<&MempoolEntry> {
         self.transactions.get(txid)
+    }
+
+    #[inline(always)]
+    pub fn get_by_commitment(
+        &self,
+        commitment: &[u8; 32],
+    ) -> Option<&MempoolEntry> {
+        self.transactions
+            .values()
+            .find(|entry| &entry.commitment == commitment)
     }
 
     #[inline(always)]
@@ -385,7 +433,8 @@ impl BitcoinPayload {
                 )
             });
 
-        let address_offset = self.inputs.len().saturating_add(self.outputs.len());
+        let address_offset =
+            self.inputs.len().saturating_add(self.outputs.len());
 
         let address_mass = self
             .addresses
@@ -397,7 +446,9 @@ impl BitcoinPayload {
                     |sum, byte| sum.saturating_add(u128::from(*byte)),
                 );
 
-                let retained = manifold.retain(byte_mass, manifold.dimension());
+                let retained =
+                    manifold.retain(byte_mass, manifold.dimension());
+
                 let mut depth = Depth::new("qp/payload");
                 depth.insert("address", address_offset + position, retained);
 
@@ -423,7 +474,11 @@ impl BitcoinPayload {
     }
 
     #[inline(always)]
-    pub fn fee_mass(&self, manifold: &QuantPerm, delta: u128) -> u128 {
+    pub fn fee_mass(
+        &self,
+        manifold: &QuantPerm,
+        delta: u128,
+    ) -> u128 {
         self.replay_mass(manifold)
             .saturating_mul(delta)
             / 100
