@@ -54,6 +54,11 @@ impl std::fmt::Display for SpendSigningError {
 
 impl std::error::Error for SpendSigningError {}
 
+impl From<SpendSigningError> for String {
+    fn from(error: SpendSigningError) -> Self {
+        error.to_string()
+    }
+}
 #[derive(Debug, Clone)]
 pub struct SignedInput {
     pub script_sig: ScriptBuf,
