@@ -195,6 +195,10 @@ pub struct BitcoinEventBlockRuntime {
 }
 
 impl BitcoinEventBlockRuntime {
+#[inline(always)]
+pub fn flow(&self) -> CapturedFlow {
+    self.flow
+}
     /// Append a runtime message to this runtime's log.
     fn log_line(&mut self, message: impl AsRef<str>) {
         let message = message.as_ref();
