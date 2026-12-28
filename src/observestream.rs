@@ -915,59 +915,57 @@ pub async fn refresh(
     );
 
     
-    // Construct PSBT v0 from an unsigned copy of the finalized transaction.
+    
+    // Submission 0 is a coinbase transaction.
+    // Its scriptSig is required and must not be stripped or signed
+    // through the ordinary transaction-signing flow.
     //
-    // Native SegWit signatures are stored in witness data. PSBT v0's
-    // unsigned transaction must not contain witness or scriptSig data.
-    //
-    // Only strip witness from this copy. The finalized transaction,
-    // mempool entry and persisted input records remain unchanged.
+    // Only materialized spend submissions receive PSBT files.
 
-    let mut unsigned_tx = tx.clone();
+    if submission != 0 {
+        let mut unsigned_tx = tx.clone();
 
-    for (index, input) in unsigned_tx.input.iter_mut().enumerate() {
-        // Native SegWit inputs must have an empty scriptSig.
-        // Do not clear it because scriptSig contributes to the txid.
-        if !input.script_sig.is_empty() {
+        for (index, input) in unsigned_tx.input.iter_mut().enumerate() {
+            if !input.script_sig.is_empty() {
+                return Err(fail(format!(
+                    "cannot create PSBT: input {index} has a non-empty scriptSig"
+                )));
+            }
+
+            input.witness = bitcoin::Witness::new();
+        }
+
+        let unsigned_txid = unsigned_tx.compute_txid();
+
+        if unsigned_txid != txid {
             return Err(fail(format!(
-                "cannot create native SegWit PSBT: input {index} has a non-empty scriptSig"
+                "PSBT transaction ID mismatch: finalized={txid} unsigned={unsigned_txid}"
             )));
         }
 
-        // Remove signatures from the PSBT copy only.
-        input.witness = bitcoin::Witness::new();
-    }
+        let psbt = bitcoin::psbt::Psbt::from_unsigned_tx(unsigned_tx)
+            .map_err(|error| {
+                fail(format!(
+                    "PSBT construction failed: submission={submission}: {error}"
+                ))
+            })?;
 
-    // Removing witness data must not change the transaction ID.
-    let unsigned_txid = unsigned_tx.compute_txid();
+        let psbt_bytes = psbt.serialize();
 
-    if unsigned_txid != txid {
-        return Err(fail(format!(
-            "PSBT transaction ID mismatch: finalized={txid} unsigned={unsigned_txid}"
-        )));
-    }
-
-    let psbt = bitcoin::psbt::Psbt::from_unsigned_tx(unsigned_tx)
+        persist_psbt(
+            substrate,
+            activation,
+            &network,
+            submission,
+            &psbt_bytes,
+        )
         .map_err(|error| {
             fail(format!(
-                "PSBT construction failed: submission={submission}: {error}"
+                "PSBT persistence failed: submission={submission}: {error}"
             ))
         })?;
+    }
 
-    let psbt_bytes = psbt.serialize();
-
-    persist_psbt(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &psbt_bytes,
-    )
-    .map_err(|error| {
-        fail(format!(
-            "PSBT persistence failed: submission={submission}: {error}"
-        ))
-    })?;
 
 
     let outputs = payload
