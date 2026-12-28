@@ -914,21 +914,43 @@ pub async fn refresh(
         pipeline.miner().mempool().len(),
     );
 
-    let transaction_bytes =
-        bitcoin::consensus::serialize(tx);
+    // Persist a real PSBT containing the unsigned transaction.
+//
+// PSBT v0 requires an unsigned transaction with empty scriptSig
+// and witness fields. Do not silently modify the transaction,
+// because its txid must remain consistent with the mempool entry.
 
-    persist_psbt(
-        substrate,
-        activation,
-        &network,
-        submission,
-        &transaction_bytes,
-    )
+let unsigned_tx = tx.clone();
+
+for (index, input) in unsigned_tx.input.iter().enumerate() {
+    if !input.script_sig.is_empty() || !input.witness.is_empty() {
+        return Err(fail(format!(
+            "cannot create PSBT: transaction input {index} is already signed"
+        )));
+    }
+}
+
+let psbt = bitcoin::psbt::Psbt::from_unsigned_tx(unsigned_tx)
     .map_err(|error| {
         fail(format!(
-            "transaction persistence failed: submission={submission}: {error}"
+            "PSBT construction failed: submission={submission}: {error}"
         ))
     })?;
+
+let psbt_bytes = psbt.serialize();
+
+persist_psbt(
+    substrate,
+    activation,
+    &network,
+    submission,
+    &psbt_bytes,
+)
+.map_err(|error| {
+    fail(format!(
+        "PSBT persistence failed: submission={submission}: {error}"
+    ))
+})?;
 
     let outputs = payload
         .outputs
