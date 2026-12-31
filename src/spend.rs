@@ -10,7 +10,7 @@ use bitcoin::{
     Amount, Script, ScriptBuf, Transaction, TxOut, Witness,
 };
 use sha2::{Digest, Sha256};
-
+use rand::{rngs::OsRng, RngCore};
 pub const SIGHASH_DEFAULT: u32 = 0x00;
 pub const SIGHASH_ALL: u32 = 0x01;
 pub const SIGHASH_NONE: u32 = 0x02;
@@ -285,63 +285,161 @@ pub fn legacy_sighash(
 
     let (base, anyone_can_pay) = parse_sighash(sighash_type)?;
 
-    if base == SIGHASH_SINGLE && input_index >= transaction.output.len() {
+    // Legacy SIGHASH_SINGLE preserves the historical out-of-range result.
+    if base == SIGHASH_SINGLE
+        && input_index >= transaction.output.len()
+    {
         let mut one = [0u8; 32];
         one[0] = 1;
         return Ok(one);
     }
 
+    // Prepare an independent transaction for legacy signing.
+    // The original transaction remains unchanged.
     let mut signing_tx = transaction.clone();
 
+    // Remove every existing unlocking ScriptSig.
+    // Existing signatures must never be included in this preimage.
     for input in &mut signing_tx.input {
         input.script_sig = ScriptBuf::new();
+    }
+
+    // Remove all witness data.
+    // This also ensures serialization does not include SegWit
+    // marker, flag, or witness sections for this legacy preimage.
+    for input in &mut signing_tx.input {
         input.witness = Witness::new();
     }
 
+    // Insert the locking script placeholder for the input being signed.
+    //
+    // P2PKH: script_code is the previous output's ScriptPubKey.
+    // P2SH-P2PKH: script_code is the validated redeemScript.
     signing_tx.input[input_index].script_sig =
         ScriptBuf::from_bytes(script_code.as_bytes().to_vec());
 
+    // Apply the selected signature-hash mode.
     match base {
-        SIGHASH_ALL => {}
+        SIGHASH_ALL => {
+            // Keep all inputs and outputs unchanged.
+        }
+
         SIGHASH_NONE => {
+            // Do not commit to any transaction outputs.
             signing_tx.output.clear();
 
-            for (index, input) in signing_tx.input.iter_mut().enumerate() {
+            // Other inputs' sequences are not committed.
+            for (index, input) in
+                signing_tx.input.iter_mut().enumerate()
+            {
                 if index != input_index {
                     input.sequence = bitcoin::Sequence::ZERO;
                 }
             }
         }
+
         SIGHASH_SINGLE => {
-            let selected_output = signing_tx.output[input_index].clone();
+            // Keep only the output corresponding to this input.
+            let selected_output =
+                signing_tx.output[input_index].clone();
+
             signing_tx.output.truncate(input_index + 1);
 
-            for output in signing_tx.output.iter_mut().take(input_index) {
+            // Earlier outputs become null outputs.
+            for output in
+                signing_tx.output.iter_mut().take(input_index)
+            {
                 output.value = Amount::from_sat(u64::MAX);
                 output.script_pubkey = ScriptBuf::new();
             }
 
             signing_tx.output[input_index] = selected_output;
 
-            for (index, input) in signing_tx.input.iter_mut().enumerate() {
+            // Other inputs' sequences are not committed.
+            for (index, input) in
+                signing_tx.input.iter_mut().enumerate()
+            {
                 if index != input_index {
                     input.sequence = bitcoin::Sequence::ZERO;
                 }
             }
         }
-        _ => return Err(SpendSigningError::SighashTypeUnsupported),
+
+        _ => {
+            return Err(
+                SpendSigningError::SighashTypeUnsupported
+            );
+        }
     }
 
+    // ANYONECANPAY signs only the selected input.
+    // Its ScriptSig placeholder is retained.
     if anyone_can_pay {
-        let current_input = signing_tx.input[input_index].clone();
+        let selected_input =
+            signing_tx.input[input_index].clone();
+
         signing_tx.input.clear();
-        signing_tx.input.push(current_input);
+        signing_tx.input.push(selected_input);
     }
 
+    // Serialize the prepared legacy transaction.
+    // All witnesses are empty, so no SegWit marker/flag is emitted.
     let mut preimage = serialize(&signing_tx);
+
+    // Append this input's exact sighash type as four-byte LE.
     preimage.extend_from_slice(&sighash_type.to_le_bytes());
 
+    // Bitcoin legacy signature hash: HASH256(preimage).
     Ok(dsha256(&preimage))
+}
+
+/// Creates a legacy ECDSA signature using fresh OS-provided
+/// nonce entropy, normalizes S to low-S, and verifies the result.
+///
+/// The secp256k1 implementation combines this entropy with its
+/// RFC6979 nonce derivation.
+fn sign_legacy_digest(
+    digest: &[u8; 32],
+    private_key: &SecretKey,
+    public_key: &PublicKey,
+    sighash_type: u32,
+) -> Result<Vec<u8>, SpendSigningError> {
+    parse_sighash(sighash_type)?;
+
+    let secp = Secp256k1::new();
+    let message = Message::from_digest(*digest);
+
+    // Obtain fresh cryptographically secure entropy for this signature.
+    let mut nonce_data = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce_data);
+
+    // RFC6979 nonce derivation with additional fresh entropy.
+    let mut signature = secp.sign_ecdsa_with_noncedata(
+        &message,
+        private_key,
+        &nonce_data,
+    );
+
+    // Enforce the Bitcoin low-S signature requirement.
+    signature.normalize_s();
+
+    // Verify the generated signature against the expected public key.
+    secp.verify_ecdsa(
+        &message,
+        &signature,
+        public_key,
+    )
+    .map_err(|_| {
+        SpendSigningError::SignatureVerificationFailed
+    })?;
+
+    // DER encode the signature.
+    let mut encoded = signature.serialize_der().to_vec();
+
+    // Append the exact one-byte sighash type used in the preimage.
+    encoded.push(sighash_type as u8);
+
+    Ok(encoded)
 }
 
 pub fn segwit_v0_sighash(
@@ -561,6 +659,7 @@ fn p2pkh_script_sig(
 ) -> Result<ScriptBuf, SpendSigningError> {
     let builder = push_data(Builder::new(), signature)?;
     let builder = push_data(builder, &public_key.serialize())?;
+
     Ok(builder.into_script())
 }
 
@@ -572,20 +671,32 @@ fn p2sh_p2pkh_script_sig(
     let builder = push_data(Builder::new(), signature)?;
     let builder = push_data(builder, &public_key.serialize())?;
     let builder = push_data(builder, redeem_script.as_bytes())?;
+
     Ok(builder.into_script())
 }
 
 pub fn sign_input_legacy(
     ctx: &mut InputSignContext<'_>,
 ) -> Result<SignedInput, String> {
-    let script_code: &Script = if ctx.prevout.script_pubkey.is_p2pkh() {
-        &ctx.prevout.script_pubkey
-    } else if ctx.prevout.script_pubkey.is_p2sh() {
-        let redeem_script = ctx.redeem_script
-            .ok_or(SpendSigningError::MissingRedeemScript)?;
+    // ---------------------------------------------------------
+    // 1. Resolve the legacy script to use in the preimage.
+    // ---------------------------------------------------------
 
+    let is_p2sh = ctx.prevout.script_pubkey.is_p2sh();
+
+    let script_code: &Script = if ctx.prevout.script_pubkey.is_p2pkh() {
+        // P2PKH uses the spent output's ScriptPubKey as scriptCode.
+        &ctx.prevout.script_pubkey
+    } else if is_p2sh {
+        // P2SH requires its redeemScript.
+        let redeem_script = ctx.redeem_script
+            .ok_or(SpendSigningError::MissingRedeemScript)
+            .map_err(|e| e.to_string())?;
+
+        // Validate HASH160(redeemScript) against the outer P2SH lock.
         let expected =
-            hash160::Hash::hash(redeem_script.as_bytes()).to_byte_array();
+            hash160::Hash::hash(redeem_script.as_bytes())
+                .to_byte_array();
 
         let bytes = ctx.prevout.script_pubkey.as_bytes();
 
@@ -595,23 +706,40 @@ pub fn sign_input_legacy(
             || bytes[22] != 0x87
             || bytes[2..22] != expected[..]
         {
-            return Err(SpendSigningError::InvalidRedeemScript.to_string());
+            return Err(
+                SpendSigningError::InvalidRedeemScript.to_string()
+            );
         }
 
+        // This implementation supports P2SH-P2PKH only.
         if !redeem_script.is_p2pkh() {
-            return Err(SpendSigningError::UnsupportedScriptTemplate.to_string());
+            return Err(
+                SpendSigningError::UnsupportedScriptTemplate.to_string()
+            );
         }
 
         redeem_script
     } else {
-        return Err(SpendSigningError::InvalidPrevoutScript.to_string());
+        return Err(
+            SpendSigningError::InvalidPrevoutScript.to_string()
+        );
     };
 
-    let secp = Secp256k1::new();
-    let public_key = PublicKey::from_secret_key(&secp, ctx.private_key);
-
-    verify_p2pkh_key(script_code, &public_key)
-        .map_err(|e| e.to_string())?;
+    // ---------------------------------------------------------
+    // 2. Prepare and hash the legacy transaction FIRST.
+    // ---------------------------------------------------------
+    //
+    // legacy_sighash:
+    // - clones the transaction;
+    // - removes every existing ScriptSig;
+    // - removes all witness data;
+    // - inserts this input's scriptCode placeholder;
+    // - applies this input's distinct sighash type;
+    // - serializes the legacy transaction;
+    // - appends the four-byte LE sighash type;
+    // - computes HASH256.
+    //
+    // The original transaction and its outputs are not modified.
 
     let digest = legacy_sighash(
         ctx.transaction,
@@ -621,16 +749,56 @@ pub fn sign_input_legacy(
     )
     .map_err(|e| e.to_string())?;
 
-    let signature = sign_digest(&digest, ctx.private_key, ctx.sighash_type)
+    // ---------------------------------------------------------
+    // 3. Derive and validate the public key.
+    // ---------------------------------------------------------
+
+    let secp = Secp256k1::new();
+
+    let public_key =
+        PublicKey::from_secret_key(&secp, ctx.private_key);
+
+    verify_p2pkh_key(script_code, &public_key)
         .map_err(|e| e.to_string())?;
 
-    let script_sig = if ctx.prevout.script_pubkey.is_p2sh() {
-        p2sh_p2pkh_script_sig(&signature, &public_key, script_code)
-            .map_err(|e| e.to_string())?
+    // ---------------------------------------------------------
+    // 4. Sign the prepared transaction hash.
+    // ---------------------------------------------------------
+
+    let signature = sign_legacy_digest(
+        &digest,
+        ctx.private_key,
+        &public_key,
+        ctx.sighash_type,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // ---------------------------------------------------------
+    // 5. Construct the final unlocking ScriptSig.
+    // ---------------------------------------------------------
+
+    let script_sig = if is_p2sh {
+        // P2SH-P2PKH:
+        // <signature> <public key> <redeemScript>
+        p2sh_p2pkh_script_sig(
+            &signature,
+            &public_key,
+            script_code,
+        )
+        .map_err(|e| e.to_string())?
     } else {
-        p2pkh_script_sig(&signature, &public_key)
-            .map_err(|e| e.to_string())?
+        // P2PKH:
+        // <signature> <public key>
+        p2pkh_script_sig(
+            &signature,
+            &public_key,
+        )
+        .map_err(|e| e.to_string())?
     };
+
+    // ---------------------------------------------------------
+    // 6. Return unlocking data for the API to insert.
+    // ---------------------------------------------------------
 
     Ok(SignedInput::legacy(script_sig))
 }
